@@ -47,6 +47,8 @@ An ID that is not in the table is rejected instead of being silently treated as 
 | `-btlfxboardid` | Patches the board-id in `BlueTool`/`bluetoothd` (macOS 14+). |
 | `-btlfxallowanyaddr` | Skips the "same address as the internal module" check (macOS 12.4+). |
 | `-btlfxnvramcheck` | Skips the internal-controller NVRAM check (macOS 14 or earlier). |
+| `-btlfxa2dpcheck` | Skips the BT clock check in the Fast-Connect A2DP reconnect path: "connected but no sound" with AirPods and other W1/H1/H2 headphones (macOS 12+, off by default). |
+| `-btlfxadvsets` | Lets `bluetoothd` use Bluetooth 5.0 LE advertising sets, extended scanning and extended create connection (AirDrop/Continuity discovery). Made for `bluetoothd` of macOS 26.4.1 (25E253) and only applied on 26.4.x; `-btlfxadvsetsforce` applies it elsewhere, only after checking that all six patches still match (`sites` = 1, see below). Needs a Bluetooth 5.0+ controller. Do not combine with ForbiddenItlwm's `-btleadv`. |
 | `-ibtnoevict` | Does not evict patched pages before a pagein (see below). Only for diagnosis: brings back the `bluetoothd` crash loop. |
 
 ### With ForbiddenItlwm (AirDrop)
@@ -74,7 +76,12 @@ works around the APFS crash loop described below in its own way (this one evicts
 The kext's messages do not show up in `log show`; only in `sudo dmesg`. The default buffer (128 KB) fills up quickly; add the
 boot-arg `msgbuf=1048576`. Look for `ibt`, `ibtp`, `btlfx` and `IntelFirmware`. The `start (IntelBTPatcher=1 BlueToolFixup=1)` line
 shows which parts are enabled. You should see `ibtp: routed __ZN15IOUSBHostDevice13deviceRequest…` (unless `-ibtupatchoff`)
-and `btlfx: patched /usr/sbin/bluetoothd: …` lines (unless `-ibtubluetooloff`).
+and `btlfx: patched /usr/sbin/bluetoothd: … at 0x…` lines, one per patch and place (unless `-ibtubluetooloff`).
+
+`ioreg -r -c IntelBTUnified -d1 | grep btlfx-patched` lists every `bluetoothd`/`BlueTool` patch active on this boot with `applied`
+(how often it was written, page re-reads included) and `sites` (how many distinct places of the binary it hit). `sites` should be 1 for
+`-btlfxa2dpcheck` and each `-btlfxadvsets` patch: 0 means the pattern did not match this macOS build, more than 1 that it also hit
+unrelated code.
 
 ## Building
 
@@ -98,8 +105,10 @@ Run `make clean` when you change `FW`. To pick another firmware, `FW` takes spac
   validated (underflow in `wLength - 3`); no descriptor leak; macOS ≤ 11 support removed. The address is sent only when a scan
   (legacy or extended) uses a random own address and the host has not set one, once per device until the next `HCI_Reset` or sleep,
   under a lock. Host commands are refused until the firmware is loaded and while the transport is asleep.
-- **`bluetoothd`/`BlueTool` patches (BlueToolFixup):** the same ones, and each logs a line the first time it is applied, so a pattern that
-  stops matching after a macOS update shows up instead of failing silently.
+- **`bluetoothd`/`BlueTool` patches (BlueToolFixup):** the same ones, and each logs a line the first time it is applied at a place, so a
+  pattern that stops matching after a macOS update shows up instead of failing silently; the `btlfx-patched` property counts them.
+  `-btlfxallowanyaddr` used to overwrite the `call` displacement it masks with zeros (no replace mask). The opt-in `-btlfxa2dpcheck` and
+  `-btlfxadvsets` patches come from [BlueToolFixup-FixA2DP-BLE](https://github.com/amane1234/BlueToolFixup-FixA2DP-BLE).
 - **`bluetoothd` crash loop (Bluetooth turning itself on and off):** the patches are written into the file's page cache, and
   `bluetoothd`/`BlueTool` are compressed on the sealed system volume in 64 KB chunks whose hash APFS checks on every pagein. With a
   patched page still resident and a neighbour in the same chunk evicted, the pagein fails (`compressed data hash mismatch`),
@@ -112,6 +121,9 @@ Run `make clean` when you change `FW`. To pick another firmware, `FW` takes spac
   waits for its aborted completion. A failed firmware download after "reset to bootloader" now fails the setup (it reported success while
   the chip re-enumerated); the device is closed before `FirmwareLoaded` is published; `fw_name` is right for Gen2 chips (Gen3 class
   shadowed it); bounds checks on firmware, DDC and TLV parsing (a DDC length of 255 looped forever and overflowed the command buffer).
+  The driver's ON state accepts `kIOPMLowPower` from the USB device, so the controller can idle-suspend (it kept the CPU package at
+  PC3). BlazarU (hw_variant `0x1d`) and its `ibt-0093-0041` firmware are supported. These two come from
+  [amane1234/IntelBluetoothFirmware](https://github.com/amane1234/IntelBluetoothFirmware).
 - **Packaging:** a single bundle and a generated `Info.plist`; reproducible builds without Xcode.
 
 ## Layout

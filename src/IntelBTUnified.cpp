@@ -22,6 +22,8 @@
 #include <IOKit/usb/IOUSBHostDevice.h>
 #include <sys/random.h>
 #include <sys/ubc.h>
+#include <kern/thread_call.h>
+#include <libkern/OSAtomic.h>
 
 #include "Devices.h"
 
@@ -256,9 +258,140 @@ static const uint8_t kSkipInternalControllerNVRAMCheckPatched13_3[] = {
     0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
 };
 
+// -btlfxa2dpcheck (de BlueToolFixup-FixA2DP-BLE, hexyan): muchos controladores de terceros, Intel
+// incluido, fallan la comprobacion HCI_Read_Clock de bluetoothd. Con auriculares Apple (W1/H1/H2) eso
+// aborta el A2DP en la reconexion Fast-Connect: "conectado pero sin sonido"
+// (OpenIntelWireless/IntelBluetoothFirmware#462). "test r14d, r14d; je" pasa a "xor r14d, r14d; jmp".
+// macOS 14+ (Sonoma/Sequoia/Tahoe)
+static const uint8_t kFastConnectA2DPGateOriginal14_0[] = {
+    0x45, 0x85, 0xF6,
+    0x74, 0x25,
+    0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00,
+    0x48, 0x8B, 0x18
+};
+static const uint8_t kFastConnectA2DPGatePatched14_0[] = {
+    0x45, 0x31, 0xF6,
+    0xEB, 0x25,
+    0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00,
+    0x48, 0x8B, 0x18
+};
+static const uint8_t kFastConnectA2DPGateMask14_0[] = {
+    0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
+    0xFF, 0xFF, 0xFF
+};
+// macOS 12/13 (Monterey/Ventura): "test ebx, ebx; je" -> "xor ebx, ebx; jmp"
+static const uint8_t kFastConnectA2DPGateOriginal12_0[] = {
+    0x85, 0xDB,
+    0x74, 0x25,
+    0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00,
+    0x48, 0x8B, 0x18
+};
+static const uint8_t kFastConnectA2DPGatePatched12_0[] = {
+    0x31, 0xDB,
+    0xEB, 0x25,
+    0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00,
+    0x48, 0x8B, 0x18
+};
+static const uint8_t kFastConnectA2DPGateMask12_0[] = {
+    0xFF, 0xFF,
+    0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
+    0xFF, 0xFF, 0xFF
+};
+
+// -btlfxadvsets (de BlueToolFixup-FixA2DP-BLE, zhuxi): conjuntos de anuncio LE de la especificacion
+// (Bluetooth 5.0), escaneo y conexion extendidos con un THIRD_PARTY_DONGLE, para el descubrimiento de
+// AirDrop/Continuity. Con el chipset 0 bluetoothd no activa la capacidad, el camino VSC alternativo
+// tambien exige un chipset conocido y el anuncio LE nunca arranca ("Stack is not started").
+// Hechos sobre el bluetoothd x86_64 de macOS 26.4.1 (25E253); solo se aplican en 26.4.x.
+// Capacidad "BT Spec advertising sets" (vtable +0x9c0): mov rcx,[rax]; mov rdi,rax; call [rcx+0x9c0]; mov r14d,eax
+static const uint8_t kSpecAdvSetsCapOriginal26[] = {
+    0x48, 0x8B, 0x08,
+    0x48, 0x89, 0xC7,
+    0xFF, 0x91, 0xC0, 0x09, 0x00, 0x00,
+    0x41, 0x89, 0xC6
+};
+// mov eax, 1 (no "mov al, 1": la instruccion siguiente copia todo eax) + nop
+static const uint8_t kSpecAdvSetsCapPatched26[] = {
+    0x48, 0x8B, 0x08,
+    0x48, 0x89, 0xC7,
+    0xB8, 0x01, 0x00, 0x00, 0x00, 0x90,
+    0x41, 0x89, 0xC6
+};
+// Capacidad de escaneo extendido (vtable +0x9a8). Apple la activa junto con la anterior: una vez usados
+// los comandos de anuncio extendidos, el controlador rechaza el escaneo LE clasico (Command Disallowed).
+static const uint8_t kExtScanCapOriginal26[] = {
+    0x48, 0x8B, 0x08,
+    0x48, 0x89, 0xC7,
+    0xFF, 0x91, 0xA8, 0x09, 0x00, 0x00,
+    0x41, 0x89, 0xC6
+};
+// Mascara de eventos LE: con chipset 0 se escribe 0x1f (solo eventos clasicos) y un escaneo extendido no
+// informa de nada. Se quita el cmove para usar la mascara completa, como cualquier chipset de Apple.
+static const uint8_t kLeEventMaskOriginal26[] = {
+    0x85, 0xC0,
+    0x48, 0x8D, 0x05, 0xA0, 0xF2, 0x8F, 0x00,
+    0x48, 0x8D, 0x15, 0xA1, 0xF2, 0x8F, 0x00,
+    0x48, 0x0F, 0x44, 0xD0
+};
+static const uint8_t kLeEventMaskPatched26[] = {
+    0x85, 0xC0,
+    0x48, 0x8D, 0x05, 0xA0, 0xF2, 0x8F, 0x00,
+    0x48, 0x8D, 0x15, 0xA1, 0xF2, 0x8F, 0x00,
+    0x0F, 0x1F, 0x40, 0x00
+};
+// Con chipset <= 3 bluetoothd desactiva LE Set Advertising Set Random Address y luego activa conjuntos con
+// direccion propia aleatoria, que el controlador rechaza (0x12). Solo se salta esa llamada (jmp +7).
+static const uint8_t kAdvSetAddrOriginal26[] = {
+    0x83, 0xB8, 0x34, 0x03, 0x00, 0x00, 0x03,
+    0x77, 0x2A,
+    0x31, 0xFF, 0xE8, 0xA2, 0x7D, 0xCE, 0xFF
+};
+static const uint8_t kAdvSetAddrPatched26[] = {
+    0x83, 0xB8, 0x34, 0x03, 0x00, 0x00, 0x03,
+    0xEB, 0x07,
+    0x31, 0xFF, 0xE8, 0xA2, 0x7D, 0xCE, 0xFF
+};
+// LE Extended Create Connection: con el escaneo extendido el controlador rechaza LE Create Connection
+// (0x200d) y bluetoothd acaba reiniciandose. Se pasa 1 al setter de gEnableExtendedCreateConnectionCommand.
+static const uint8_t kExtCreateConnOriginal26[] = {
+    0x0F, 0xB6, 0xBD, 0x5E, 0xFF, 0xFF, 0xFF,
+    0xE8, 0x2F, 0xB0, 0xCF, 0xFF
+};
+static const uint8_t kExtCreateConnPatched26[] = {
+    0xBF, 0x01, 0x00, 0x00, 0x00, 0x66, 0x90,
+    0xE8, 0x2F, 0xB0, 0xCF, 0xFF
+};
+// bluetoothd solo reenvia la direccion aleatoria de un conjunto cuando cambia, pero el controlador Intel
+// la olvida al reescribir los parametros del conjunto y cada activacion falla con 0x12. Se envia siempre.
+static const uint8_t kAdvSetAddrResendOriginal26[] = {
+    0x8B, 0x54, 0x3A, 0x03,
+    0x33, 0x94, 0x08, 0x11, 0x0D, 0x00, 0x00,
+    0x44, 0x09, 0xC2,
+    0x0F, 0x84, 0x80, 0x00, 0x00, 0x00
+};
+static const uint8_t kAdvSetAddrResendPatched26[] = {
+    0x8B, 0x54, 0x3A, 0x03,
+    0x33, 0x94, 0x08, 0x11, 0x0D, 0x00, 0x00,
+    0x44, 0x09, 0xC2,
+    0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00
+};
+
 static bool shouldPatchBoardId = false;
 static bool shouldPatchAddress = false;
 static bool shouldPatchNvramCheck = false;
+static bool shouldPatchA2DPCheck = false;
+static bool shouldPatchSpecAdvSets = false;
+
+// Los parches advsets salen del bluetoothd de 26.4.1. La mayoria llevan desplazamientos relativos a rip y
+// no coinciden en otra version, pero los dos de capacidad solo fijan un offset de vtable, que otras
+// versiones usan para otros metodos: se aplicarian sin el resto, bluetoothd mezclaria comandos LE
+// extendidos y clasicos y se reiniciaria cortando todas las conexiones.
+static bool isVerifiedSpecAdvSetsBuild() {
+    return getKernelVersion() == KernelVersion::Tahoe && getKernelMinorVersion() == 4;
+}
 
 static constexpr size_t kBoardIdSize = sizeof("Mac-F60DEB81FF30ACF6");
 static constexpr size_t kBoardIdSizeLegacy = sizeof("Mac-F22586C8");
@@ -272,43 +405,165 @@ static const char boardIdsWithUSBBluetooth[][kBoardIdSize] = {
 
 static mach_vm_address_t orig_cs_validate {};
 
-// Cada parche deja constancia la primera vez que se aplica. Si tras una actualizacion de macOS
-// un patron deja de coincidir, el parche desaparece del log en vez de fallar en silencio.
-enum PatchId : uint32_t {
-    PatchSkipUpdate  = 1u << 0,
-    PatchBlueToolBid = 1u << 1,
-    PatchVendor      = 1u << 2,
-    PatchChipset     = 1u << 3,
-    PatchChipset13   = 1u << 4,
-    PatchChipset15   = 1u << 5,
-    PatchNvram       = 1u << 6,
-    PatchBtdBid      = 1u << 7,
-    PatchAddress     = 1u << 8,
-};
-static uint32_t appliedPatches = 0;
+// cs_validate_page se ejecuta en cada pagein, asi que un parche se vuelve a aplicar cada vez que una pagina se
+// desaloja y se relee. Cada parche cuenta cuantas veces se aplico y en cuantos sitios distintos del binario
+// (offsets del archivo). "sites" es el numero a mirar: 1 para la puerta a2dpcheck y cada parche advsets; mas
+// significa que el patron tambien toco codigo ajeno, 0 que no coincidio (otra version de macOS). Se publica
+// en la propiedad btlfx-patched:  ioreg -r -c IntelBTUnified -d1 | grep btlfx-patched
+// Cada sitio nuevo se registra una vez en el log; tras una actualizacion de macOS un patron que deja de
+// coincidir desaparece del log en vez de fallar en silencio.
+static constexpr size_t kMaxTrackedSites = 8;
 
-static inline void notePatch(PatchId id, const char *name, const char *path) {
-    if ((__atomic_fetch_or(&appliedPatches, (uint32_t)id, __ATOMIC_RELAXED) & id) == 0)
-        SYSLOG(MODULE_BTLFX, "patched %s: %s", path, name);
+struct PatchStat {
+    const char *name;
+    bool active;                                   // activo en este arranque (boot-args, version de macOS)
+    volatile SInt32 applied;                       // sustituciones, incluidas paginas releidas
+    volatile SInt32 sites;                         // offsets distintos, hasta kMaxTrackedSites
+    volatile UInt64 siteOffsets[kMaxTrackedSites]; // offset + 1, 0 = libre
+    volatile bool moreSites;                       // hay mas sitios de los que se guardan
+};
+
+enum PatchId : size_t {
+    PatchSkipUpdate,
+    PatchBlueToolBid,
+    PatchVendor,
+    PatchChipset,
+    PatchChipset13,
+    PatchChipset15,
+    PatchNvram,
+    PatchBtdBid,
+    PatchAddress,
+    PatchA2DPGate,
+    PatchSpecAdvSetsCap,
+    PatchExtScanCap,
+    PatchLeEventMask,
+    PatchAdvSetAddr,
+    PatchExtCreateConn,
+    PatchAdvSetAddrResend,
+    PatchCount
+};
+
+static PatchStat patchStats[PatchCount] = {
+    { "BlueTool skip firmware auto-update" },
+    { "BlueTool board-id" },
+    { "vendor check" },
+    { "chipset range check" },
+    { "chipset range check (13.3)" },
+    { "chipset range check (15.4)" },
+    { "internal controller NVRAM check" },
+    { "board-id" },
+    { "same-address check" },
+    { "a2dpcheck fast-connect gate" },
+    { "advsets BT Spec advertising sets capability" },
+    { "advsets extended scanning capability" },
+    { "advsets LE event mask" },
+    { "advsets advertising set random address" },
+    { "advsets extended create connection" },
+    { "advsets advertising set address resend" },
+};
+
+// Publicar propiedades reserva memoria y toma locks del registro, cosa que no se puede hacer dentro de
+// cs_validate_page (camino de fallo de pagina): ahi solo se cuentan y se encola esta llamada.
+static thread_call_t patchStatsCall {nullptr};
+
+static void updatePatchStats(thread_call_param_t, thread_call_param_t) {
+    IOService *service = ADDPR(selfInstance);
+    if (!service) {
+        // El servicio del plugin aun no ha arrancado: reintentar en un segundo
+        uint64_t deadline;
+        clock_interval_to_deadline(1, kSecondScale, &deadline);
+        thread_call_enter_delayed(patchStatsCall, deadline);
+        return;
+    }
+    OSDictionary *all = OSDictionary::withCapacity(PatchCount);
+    if (!all)
+        return;
+    for (const PatchStat &stat : patchStats) {
+        if (!stat.active)
+            continue;
+        OSDictionary *entry = OSDictionary::withCapacity(3);
+        OSNumber *applied = OSNumber::withNumber(static_cast<UInt32>(stat.applied), 32);
+        OSNumber *sites = OSNumber::withNumber(static_cast<UInt32>(stat.sites), 32);
+        if (entry && applied && sites) {
+            entry->setObject("applied", applied);
+            entry->setObject("sites", sites);
+            if (stat.moreSites)
+                entry->setObject("more-sites", kOSBooleanTrue);
+            all->setObject(stat.name, entry);
+        }
+        OSSafeReleaseNULL(applied);
+        OSSafeReleaseNULL(sites);
+        OSSafeReleaseNULL(entry);
+    }
+    service->setProperty("btlfx-patched", all);
+    all->release();
 }
 
-static inline bool searchAndPatch(PatchId id, const char *name, const void *haystack, size_t haystackSize, const char *path, const void *needle, size_t findSize, const void *patch, size_t replaceSize) {
-    if (!KernelPatcher::findAndReplace(const_cast<void *>(haystack), haystackSize, needle, findSize, patch, replaceSize))
-        return false;
-    notePatch(id, name, path);
-    return true;
+// Devuelve true si el offset no se habia visto
+static bool recordSite(PatchStat &stat, UInt64 fileOffset) {
+    const UInt64 key = fileOffset + 1;
+    for (size_t i = 0; i < kMaxTrackedSites; i++) {
+        UInt64 current = stat.siteOffsets[i];
+        if (current == key)
+            return false;
+        if (current == 0) {
+            if (OSCompareAndSwap64(0, key, &stat.siteOffsets[i])) {
+                OSIncrementAtomic(&stat.sites);
+                return true;
+            }
+            // Otra CPU ocupo el hueco primero; puede haber guardado este mismo offset
+            if (stat.siteOffsets[i] == key)
+                return false;
+        }
+    }
+    bool first = !stat.moreSites;
+    stat.moreSites = true;
+    return first;
+}
+
+// Sustituye cada coincidencia de la pagina por separado para registrar cada sitio. Las mascaras, si las hay,
+// miden findSize; replaceSize solo puede diferir de findSize sin mascaras. Sin replaceMask los bytes
+// enmascarados de find (p. ej. un desplazamiento de call) se sobrescribirian con los de replace.
+static bool applyPatch(PatchId id, const void *data, memory_object_offset_t pageOffset, const char *path,
+                       const void *find, size_t findSize, const void *findMask,
+                       const void *replace, size_t replaceSize, const void *replaceMask) {
+    PatchStat &stat = patchStats[id];
+    auto page = static_cast<uint8_t *>(const_cast<void *>(data));
+    size_t applied = 0;
+    size_t offset = 0;
+    while (offset + findSize <= PAGE_SIZE) {
+        size_t found = offset;
+        if (!KernelPatcher::findPattern(find, findMask, findSize, page, PAGE_SIZE, &found))
+            break;
+        if (!KernelPatcher::findAndReplaceWithMask(page + found, findSize, find, findSize, findMask, findMask ? findSize : 0,
+                                                   replace, replaceSize, replaceMask, replaceMask ? findSize : 0, 1, 0))
+            break;
+        applied++;
+        const UInt64 fileOffset = static_cast<UInt64>(pageOffset) + found;
+        if (recordSite(stat, fileOffset))
+            SYSLOG(MODULE_BTLFX, "patched %s: %s at 0x%llx", path, stat.name, (unsigned long long)fileOffset);
+        offset = found + findSize;
+    }
+    if (applied) {
+        OSAddAtomic(static_cast<SInt32>(applied), &stat.applied);
+        // Si ya esta encolada no se encola dos veces
+        if (patchStatsCall)
+            thread_call_enter(patchStatsCall);
+    }
+    return applied != 0;
 }
 
 template <size_t findSize, size_t replaceSize>
-static inline bool searchAndPatch(PatchId id, const char *name, const void *haystack, size_t haystackSize, const char *path, const uint8_t (&needle)[findSize], const uint8_t (&patch)[replaceSize]) {
-    return searchAndPatch(id, name, haystack, haystackSize, path, needle, findSize, patch, replaceSize);
+static inline bool applyPatch(PatchId id, const void *data, memory_object_offset_t pageOffset, const char *path,
+                              const uint8_t (&find)[findSize], const uint8_t (&replace)[replaceSize]) {
+    return applyPatch(id, data, pageOffset, path, find, findSize, nullptr, replace, replaceSize, nullptr);
 }
 
-static inline bool searchAndPatchWithMask(PatchId id, const char *name, const void *haystack, size_t haystackSize, const char *path, const void *needle, size_t findSize, const void *findMask, size_t findMaskSize, const void *patch, size_t replaceSize) {
-    if (!KernelPatcher::findAndReplaceWithMask(const_cast<void *>(haystack), haystackSize, needle, findSize, findMask, findMaskSize, patch, replaceSize, nullptr, 0))
-        return false;
-    notePatch(id, name, path);
-    return true;
+// La misma mascara para buscar y para sustituir: los bytes enmascarados se conservan.
+template <size_t size>
+static inline bool applyPatchWithMask(PatchId id, const void *data, memory_object_offset_t pageOffset, const char *path,
+                                      const uint8_t (&find)[size], const uint8_t (&mask)[size], const uint8_t (&replace)[size]) {
+    return applyPatch(id, data, pageOffset, path, find, size, mask, replace, size, mask);
 }
 
 #pragma mark - Paginas parcheadas y bloques comprimidos de APFS
@@ -425,23 +680,45 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
     if (vn_getpath(vp, path, &pathlen) == 0 && UNLIKELY(strncmp(path, "/usr/sbin/", dirLength) == 0)) {
         bool patched = false;
         if (strcmp(path + dirLength, "BlueTool") == 0) {
-            patched |= searchAndPatch(PatchSkipUpdate, "skip firmware auto-update", data, PAGE_SIZE, path, kSkipUpdateFilePathOriginal, kSkipUpdateFilePathPatched);
+            patched |= applyPatch(PatchSkipUpdate, data, page_offset, path, kSkipUpdateFilePathOriginal, kSkipUpdateFilePathPatched);
             if (shouldPatchBoardId)
-                patched |= searchAndPatch(PatchBlueToolBid, "board-id", data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
+                patched |= applyPatch(PatchBlueToolBid, data, page_offset, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, nullptr,
+                                      BaseDeviceInfo::get().boardIdentifier, kBoardIdSize, nullptr);
         }
         else if (strcmp(path + dirLength, "bluetoothd") == 0) {
-            patched |= searchAndPatch(PatchVendor, "vendor check", data, PAGE_SIZE, path, kVendorCheckOriginal, kVendorCheckPatched);
-            patched |= searchAndPatch(PatchChipset, "chipset range check", data, PAGE_SIZE, path, kBadChipsetCheckOriginal, kBadChipsetCheckPatched);
-            if (getKernelVersion() >= KernelVersion::Ventura && getKernelVersion() < KernelVersion::Sequoia)
-                patched |= searchAndPatch(PatchChipset13, "chipset range check (13.3)", data, PAGE_SIZE, path, kBadChipsetCheckOriginal13_3, kBadChipsetCheckPatched13_3);
-            if (getKernelVersion() >= KernelVersion::Sequoia)
-                patched |= searchAndPatch(PatchChipset15, "chipset range check (15.4)", data, PAGE_SIZE, path, kBadChipsetCheckOriginal15_4, kBadChipsetCheckPatched15_4);
+            patched |= applyPatch(PatchVendor, data, page_offset, path, kVendorCheckOriginal, kVendorCheckPatched);
+            patched |= applyPatch(PatchChipset, data, page_offset, path, kBadChipsetCheckOriginal, kBadChipsetCheckPatched);
+            if (patchStats[PatchChipset13].active)
+                patched |= applyPatch(PatchChipset13, data, page_offset, path, kBadChipsetCheckOriginal13_3, kBadChipsetCheckPatched13_3);
+            if (patchStats[PatchChipset15].active)
+                patched |= applyPatch(PatchChipset15, data, page_offset, path, kBadChipsetCheckOriginal15_4, kBadChipsetCheckPatched15_4);
+            // Todo el patron se sustituye por NOP, incluidos los saltos enmascarados: sin replaceMask.
             if (shouldPatchNvramCheck)
-                patched |= searchAndPatchWithMask(PatchNvram, "internal controller NVRAM check", data, PAGE_SIZE, path, kSkipInternalControllerNVRAMCheck13_3, sizeof(kSkipInternalControllerNVRAMCheck13_3), kSkipInternalControllerNVRAMCheckMask13_3, sizeof(kSkipInternalControllerNVRAMCheckMask13_3), kSkipInternalControllerNVRAMCheckPatched13_3, sizeof(kSkipInternalControllerNVRAMCheckPatched13_3));
+                patched |= applyPatch(PatchNvram, data, page_offset, path, kSkipInternalControllerNVRAMCheck13_3, sizeof(kSkipInternalControllerNVRAMCheck13_3),
+                                      kSkipInternalControllerNVRAMCheckMask13_3, kSkipInternalControllerNVRAMCheckPatched13_3,
+                                      sizeof(kSkipInternalControllerNVRAMCheckPatched13_3), nullptr);
             if (shouldPatchBoardId)
-                patched |= searchAndPatch(PatchBtdBid, "board-id", data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
+                patched |= applyPatch(PatchBtdBid, data, page_offset, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, nullptr,
+                                      BaseDeviceInfo::get().boardIdentifier, kBoardIdSize, nullptr);
+            // El desplazamiento del call se conserva (antes se escribia 00 00 00 00 encima).
             if (shouldPatchAddress)
-                patched |= searchAndPatchWithMask(PatchAddress, "same-address check", data, PAGE_SIZE, path, kSkipAddressCheckOriginal, sizeof(kSkipAddressCheckOriginal), kSkipAddressCheckMask, sizeof(kSkipAddressCheckMask), kSkipAddressCheckPatched, sizeof(kSkipAddressCheckPatched));
+                patched |= applyPatchWithMask(PatchAddress, data, page_offset, path, kSkipAddressCheckOriginal, kSkipAddressCheckMask, kSkipAddressCheckPatched);
+            if (shouldPatchA2DPCheck) {
+                if (getKernelVersion() >= KernelVersion::Sonoma)
+                    patched |= applyPatchWithMask(PatchA2DPGate, data, page_offset, path, kFastConnectA2DPGateOriginal14_0,
+                                                  kFastConnectA2DPGateMask14_0, kFastConnectA2DPGatePatched14_0);
+                else
+                    patched |= applyPatchWithMask(PatchA2DPGate, data, page_offset, path, kFastConnectA2DPGateOriginal12_0,
+                                                  kFastConnectA2DPGateMask12_0, kFastConnectA2DPGatePatched12_0);
+            }
+            if (shouldPatchSpecAdvSets) {
+                patched |= applyPatch(PatchSpecAdvSetsCap, data, page_offset, path, kSpecAdvSetsCapOriginal26, kSpecAdvSetsCapPatched26);
+                patched |= applyPatch(PatchExtScanCap, data, page_offset, path, kExtScanCapOriginal26, kSpecAdvSetsCapPatched26);
+                patched |= applyPatch(PatchLeEventMask, data, page_offset, path, kLeEventMaskOriginal26, kLeEventMaskPatched26);
+                patched |= applyPatch(PatchAdvSetAddr, data, page_offset, path, kAdvSetAddrOriginal26, kAdvSetAddrPatched26);
+                patched |= applyPatch(PatchExtCreateConn, data, page_offset, path, kExtCreateConnOriginal26, kExtCreateConnPatched26);
+                patched |= applyPatch(PatchAdvSetAddrResend, data, page_offset, path, kAdvSetAddrResendOriginal26, kAdvSetAddrResendPatched26);
+            }
         }
         if (patched)
             rememberPatchedPage(vp, (off_t)page_offset);
@@ -467,6 +744,31 @@ static void processPatcher(KernelPatcher &patcher) {
         shouldPatchAddress = checkKernelArgument("-btlfxallowanyaddr");
     if (getKernelVersion() <= KernelVersion::Sonoma)
         shouldPatchNvramCheck = checkKernelArgument("-btlfxnvramcheck");
+    shouldPatchA2DPCheck = checkKernelArgument("-btlfxa2dpcheck");
+    shouldPatchSpecAdvSets = checkKernelArgument("-btlfxadvsets");
+    if (shouldPatchSpecAdvSets && !isVerifiedSpecAdvSetsBuild() && !checkKernelArgument("-btlfxadvsetsforce")) {
+        SYSLOG(MODULE_BTLFX, "[advsets] made for macOS 26.4.x only, not applied on Darwin %d.%d (-btlfxadvsetsforce overrides)",
+               getKernelVersion(), getKernelMinorVersion());
+        shouldPatchSpecAdvSets = false;
+    }
+    if (shouldPatchSpecAdvSets)
+        SYSLOG(MODULE_BTLFX, "[advsets] BT Spec LE advertising sets for third-party controllers enabled");
+    if (shouldPatchA2DPCheck)
+        SYSLOG(MODULE_BTLFX, "[a2dpcheck] bluetoothd Read Clock workaround enabled (fast-connect A2DP bypass)");
+    // Solo los parches de este arranque aparecen en btlfx-patched
+    patchStats[PatchSkipUpdate].active = true;
+    patchStats[PatchBlueToolBid].active = shouldPatchBoardId;
+    patchStats[PatchVendor].active = true;
+    patchStats[PatchChipset].active = true;
+    patchStats[PatchChipset13].active = getKernelVersion() >= KernelVersion::Ventura && getKernelVersion() < KernelVersion::Sequoia;
+    patchStats[PatchChipset15].active = getKernelVersion() >= KernelVersion::Sequoia;
+    patchStats[PatchNvram].active = shouldPatchNvramCheck;
+    patchStats[PatchBtdBid].active = shouldPatchBoardId;
+    patchStats[PatchAddress].active = shouldPatchAddress;
+    patchStats[PatchA2DPGate].active = shouldPatchA2DPCheck;
+    for (size_t i = PatchSpecAdvSetsCap; i <= PatchAdvSetAddrResend; i++)
+        patchStats[i].active = shouldPatchSpecAdvSets;
+    patchStatsCall = thread_call_allocate(updatePatchStats, nullptr);
     // Antes que cs_validate_page: si esto falla no se registra ninguna pagina y todo sigue como antes.
     if (checkKernelArgument("-ibtnoevict")) {
         SYSLOG(MODULE_BTLFX, "-ibtnoevict: patched pages are not evicted before pagein");

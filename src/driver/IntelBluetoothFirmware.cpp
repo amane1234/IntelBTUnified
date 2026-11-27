@@ -37,7 +37,10 @@ enum { kMyOffPowerState = 0, kMyOnPowerState = 1 };
 static IOPMPowerState myTwoStates[2] =
 {
     {1, kIOPMPowerOff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-    {1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0}
+    // inputPowerRequirement kIOPMLowPower (antes kIOPMPowerOn): un hijo de energia que exige kIOPMPowerOn
+    // desactiva la suspension por inactividad del IOUSBHostDevice (IOUSBHostFamily.h), y el controlador
+    // nunca se suspendia: el paquete de la CPU no bajaba de PC3.
+    {1, kIOPMPowerOn, kIOPMPowerOn, kIOPMLowPower, 0, 0, 0, 0, 0, 0, 0, 0}
 };
 
 static IOReturn capabilityChanged(void *target, void *, UInt32 message, IOService *, void *arg, vm_size_t)

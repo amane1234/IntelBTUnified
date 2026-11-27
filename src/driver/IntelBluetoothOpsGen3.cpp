@@ -222,6 +222,7 @@ setup()
         case 0x19:
         case 0x1b:
         case 0x1c:
+        case 0x1d:      /* BlazarU (BzrU) */
             /* Display version information of TLV type */
             if (!versionInfoTLV(&verTLV))
                 return false;
@@ -659,6 +660,7 @@ versionInfoTLV(IntelVersionTLV *version)
         case 0x19:    /* Slr-F */
         case 0x1b:    /* Mgr */
         case 0x1c:    /* Gale Peak (GaP) */
+        case 0x1d:    /* BlazarU (BzrU) */
             break;
         default:
             XYLog("Unsupported Intel hardware variant (0x%x)\n",
