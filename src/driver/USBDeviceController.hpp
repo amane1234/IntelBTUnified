@@ -20,7 +20,8 @@
 #include "Hci.h"
 
 typedef struct {
-    int status;
+    bool done;
+    IOReturn status;
     uint32_t dataLen;
 } InterruptResp;
 

@@ -210,7 +210,7 @@ resetToBootloader()
     cmd->len = sizeof(params);
     memcpy(cmd->data, &params, sizeof(params));
     
-    ret = m_pUSBDeviceController->sendHCIRequest(cmd, HCI_INIT_TIMEOUT);
+    ret = m_pUSBDeviceController->sendHCIRequest(cmd, HCI_INIT_TIMEOUT) == kIOReturnSuccess;
     
     /* Current Intel BT controllers(ThP/JfP) hold the USB reset
      * lines for 2ms when it receives Intel Reset in bootloader mode.

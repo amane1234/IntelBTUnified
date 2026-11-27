@@ -44,7 +44,7 @@ bootloaderSetupTLV(IntelVersionTLV *verTLV)
 {
     uint32_t bootParams;
     char ddcname[64];
-    IntelVersionTLV newVerTLV;
+    IntelVersionTLV newVerTLV {};
     
     /* Set the default boot parameter to 0x0 and it is updated to
      * SKU specific boot parameter after reading Intel_Write_Boot_Params
@@ -84,7 +84,8 @@ bootloaderSetupTLV(IntelVersionTLV *verTLV)
         return false;
     }
     
-    versionInfoTLV(&newVerTLV);
+    if (!versionInfoTLV(&newVerTLV) || newVerTLV.img_type != 0x03)
+        return false;
     
 finish:
     /* Set the event mask for Intel specific vendor events. This enables
@@ -113,6 +114,10 @@ setup()
      * So, it uses new format to support both legacy and new format.
      */
     int actLen = readVersionTyP(verPtr);
+    if (!actLen) {
+        IOSleep(100);
+        actLen = readVersionTyP(verPtr);
+    }
     
     if (actLen <= 0) {
         XYLog("Reading Intel version command failed\n");
@@ -124,7 +129,8 @@ setup()
         XYLog("Read the legacy Intel version information\n");
         
         /* Display version information */
-        intelVersionInfo(verPtr);
+        if (!intelVersionInfo(verPtr))
+            return false;
         
         /* Check for supported iBT hardware variants of this firmware
          * loading method.
@@ -168,8 +174,7 @@ setup()
     if (INTEL_HW_PLATFORM(verTLV.cnvi_bt) != 0x37) {
         XYLog("Unsupported Intel hardware platform (0x%2x)\n",
               INTEL_HW_PLATFORM(verTLV.cnvi_bt));
-        // TODO: We found that the Gen 2 bluetooth may return different size with IntelVersion when in OPERATIONAL mode, then the code will go here, considering we will not attach the really unsupported device to this driver, so we fake it as firmware loaded done here.
-        return true;
+        return readVersion(verPtr) && intelVersionInfo(verPtr) && verPtr->fw_variant == 0x23;
     }
     
     /* Check for supported iBT hardware variants of this firmware
@@ -203,7 +208,7 @@ setup()
              * HCI_Intel_Read_Version to get the version information and
              * run the legacy bootloader setup.
              */
-            if (!readVersion(verPtr)) {
+            if (!readVersion(verPtr) || !intelVersionInfo(verPtr)) {
                 XYLog("Intel Read version failed\n");
                 return false;
             }
@@ -218,7 +223,8 @@ setup()
         case 0x1b:
         case 0x1c:
             /* Display version information of TLV type */
-            versionInfoTLV(&verTLV);
+            if (!versionInfoTLV(&verTLV))
+                return false;
             
             if (!bootloaderSetupTLV(&verTLV)) {
                 return false;
@@ -239,9 +245,6 @@ downloadFirmware(IntelVersionTLV *ver, uint32_t *bootParams)
     char fwname[64];
     OSData *fwData = NULL;
     IOReturn ior;
-    uint32_t actSize = 0;
-    uint8_t buf[CMD_BUF_MAX_SIZE];
-    HciResponse *resp = (HciResponse *)buf;
     bool firmwareMode = false;
     bool ret = true;
     
@@ -316,22 +319,13 @@ downloadFirmware(IntelVersionTLV *ver, uint32_t *bootParams)
      * and thus just timeout if that happens and fail the setup
      * of this device.
      */
-    memset(buf, 0, sizeof(buf));
-    ior = m_pUSBDeviceController->interruptPipeRead(resp, sizeof(buf), &actSize, 5000);
-    if (ior != kIOReturnSuccess) {
-        XYLog("waiting for firmware download done timeout\n");
+    ior = waitIntelNotification(0x06, 5000);
+    ret = ior == kIOReturnSuccess;
+    if (!ret) {
+        XYLog("Intel firmware download notification failed: %d\n", ior);
         resetToBootloader();
-        ret = false;
-        goto done;
     }
-    
-    if (resp->evt.evt == 0xff && resp->numCommands == 0x06) {
-        XYLog("Notify: Firmware download done\n");
-        goto done;
-    }
-    
-    ret = false;
-    
+
 done:
     OSSafeReleaseNULL(fwData);
     return ret;
@@ -480,6 +474,8 @@ parseVersionTLV(IntelVersionTLV *version, const uint8_t *versionDataPtr, int len
     IntelTLV *tlv;
 
     /* Consume Command Complete Status field */
+    if (len < 1 || *versionDataPtr != 0)
+        return false;
     versionDataPtr++;
     len--;
     
@@ -489,27 +485,38 @@ parseVersionTLV(IntelVersionTLV *version, const uint8_t *versionDataPtr, int len
      * to keep the existing setup flow
      */
     while (len > 0) {
+        if (len < (int)sizeof(IntelTLV))
+            return false;
         tlv = (IntelTLV *)versionDataPtr;
+        if (tlv->len > len - (int)sizeof(IntelTLV))
+            return false;
         switch (tlv->type) {
             case INTEL_TLV_CNVI_TOP:
+                if (tlv->len < 4) return false;
                 version->cnvi_top = get_unaligned_le32(tlv->val);
                 break;
             case INTEL_TLV_CNVR_TOP:
+                if (tlv->len < 4) return false;
                 version->cnvr_top = get_unaligned_le32(tlv->val);
                 break;
             case INTEL_TLV_CNVI_BT:
+                if (tlv->len < 4) return false;
                 version->cnvi_bt = get_unaligned_le32(tlv->val);
                 break;
             case INTEL_TLV_CNVR_BT:
+                if (tlv->len < 4) return false;
                 version->cnvr_bt = get_unaligned_le32(tlv->val);
                 break;
             case INTEL_TLV_DEV_REV_ID:
+                if (tlv->len < 2) return false;
                 version->dev_rev_id = get_unaligned_le16(tlv->val);
                 break;
             case INTEL_TLV_IMAGE_TYPE:
+                if (tlv->len < 1) return false;
                 version->img_type = tlv->val[0];
                 break;
             case INTEL_TLV_TIME_STAMP:
+                if (tlv->len < 2) return false;
                 /* If image type is Operational firmware (0x03), then
                  * running FW Calendar Week and Year information can
                  * be extracted from Timestamp information
@@ -519,9 +526,11 @@ parseVersionTLV(IntelVersionTLV *version, const uint8_t *versionDataPtr, int len
                 version->timestamp = get_unaligned_le16(tlv->val);
                 break;
             case INTEL_TLV_BUILD_TYPE:
+                if (tlv->len < 1) return false;
                 version->build_type = tlv->val[0];
                 break;
             case INTEL_TLV_BUILD_NUM:
+                if (tlv->len < 4) return false;
                 /* If image type is Operational firmware (0x03), then
                  * running FW build number can be extracted from the
                  * Build information
@@ -530,32 +539,41 @@ parseVersionTLV(IntelVersionTLV *version, const uint8_t *versionDataPtr, int len
                 version->build_num = get_unaligned_le32(tlv->val);
                 break;
             case INTEL_TLV_SECURE_BOOT:
+                if (tlv->len < 1) return false;
                 version->secure_boot = tlv->val[0];
                 break;
             case INTEL_TLV_OTP_LOCK:
+                if (tlv->len < 1) return false;
                 version->otp_lock = tlv->val[0];
                 break;
             case INTEL_TLV_API_LOCK:
+                if (tlv->len < 1) return false;
                 version->api_lock = tlv->val[0];
                 break;
             case INTEL_TLV_DEBUG_LOCK:
+                if (tlv->len < 1) return false;
                 version->debug_lock = tlv->val[0];
                 break;
             case INTEL_TLV_MIN_FW:
+                if (tlv->len < 3) return false;
                 version->min_fw_build_nn = tlv->val[0];
                 version->min_fw_build_cw = tlv->val[1];
                 version->min_fw_build_yy = tlv->val[2];
                 break;
             case INTEL_TLV_LIMITED_CCE:
+                if (tlv->len < 1) return false;
                 version->limited_cce = tlv->val[0];
                 break;
             case INTEL_TLV_SBE_TYPE:
+                if (tlv->len < 1) return false;
                 version->sbe_type = tlv->val[0];
                 break;
             case INTEL_TLV_OTP_BDADDR:
+                if (tlv->len != 6) return false;
                 memcpy(&version->otp_bd_addr, tlv->val, tlv->len);
                 break;
             case INTEL_TLV_GIT_SHA1:
+                if (tlv->len < 4) return false;
                 version->git_sha1 = get_unaligned_le32(tlv->val);
                 break;
             default:
@@ -600,9 +618,7 @@ readVersionTLV(IntelVersionTLV *version)
     versionDataPtr = resp->data;
     len = actLen - 5;
     
-    parseVersionTLV(version, versionDataPtr, len);
-    
-    return true;
+    return parseVersionTLV(version, versionDataPtr, len);
 }
 
 bool IntelBluetoothOpsGen3::

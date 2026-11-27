@@ -35,7 +35,6 @@
 #define HCI_OP_LE_SET_SCAN_PARAM    0x200B
 #define HCI_OP_LE_SET_RANDOM_ADDR   0x2005
 #define HCI_CMD_HDR_SIZE            3
-#define MAX_HCI_BUF_LEN             255
 
 typedef struct __attribute__((packed)) {
     uint16_t opcode;
@@ -48,8 +47,9 @@ static mach_vm_address_t oldHostDeviceRequest {};
 // El original usaba una direccion constante igual para todo el mundo. Ahora se genera
 // una por arranque. Una direccion estatica aleatoria BLE exige los dos bits altos a 1.
 static uint8_t randomAddrCmd[HCI_CMD_HDR_SIZE + 6];
-// 1 = ya enviada tras el ultimo HCI_Reset. Se toca desde un hook que puede ejecutarse en paralelo.
-static int randomAddrSent = 0;
+// Serialize address changes and resets issued through the runtime hook.
+static IOLock *scanLock;
+static constexpr char addressKey[] = "IntelBTRandomAddressSent";
 
 static void makeRandomAddressCommand() {
     uint8_t addr[6];
@@ -80,12 +80,7 @@ static bool isIntelBluetooth(IOUSBHostDevice *dev) {
 
 static IOReturn newHostDeviceRequest(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data, IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion, unsigned int timeout);
 
-static void sendRandomAddress(void *that, IOService *provider, unsigned int timeout) {
-    StandardUSB::DeviceRequest req {};
-    req.bmRequestType = makeDeviceRequestbmRequestType(kRequestDirectionOut, kRequestTypeClass, kRequestRecipientInterface);
-    req.bRequest = 0xE0;
-    req.wValue = 0;
-    req.wIndex = 0;
+static IOReturn sendRandomAddress(void *that, IOService *provider, StandardUSB::DeviceRequest req, unsigned int timeout) {
     req.wLength = sizeof(randomAddrCmd);
     unsigned int len = sizeof(randomAddrCmd);
 
@@ -100,8 +95,7 @@ static void sendRandomAddress(void *that, IOService *provider, unsigned int time
         desc->release();
     }
     SYSLOG(MODULE_IBTP, "[PATCH] Sending random address HCI: 0x%x", ret);
-    if (ret != kIOReturnSuccess)
-        __atomic_store_n(&randomAddrSent, 0, __ATOMIC_SEQ_CST);  // reintentar en el siguiente scan
+    return ret;
 }
 
 static IOReturn newHostDeviceRequest(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data, IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion, unsigned int timeout) {
@@ -112,29 +106,63 @@ static IOReturn newHostDeviceRequest(void *that, IOService *provider, StandardUS
         (request.bmRequestType & kDeviceRequestDirectionMask) == (kRequestDirectionOut << kDeviceRequestDirectionPhase) &&
         (request.bmRequestType & kDeviceRequestTypeMask) == (kRequestTypeClass << kDeviceRequestTypePhase) &&
         isIntelBluetooth(dev)) {
-        uint8_t hciBuf[MAX_HCI_BUF_LEN] = {};
-        const HciCommandHdr *hdr = nullptr;
-        if (data != nullptr) {
-            hdr = static_cast<const HciCommandHdr *>(data);
-        } else if (descriptor != nullptr && descriptor->getLength() >= HCI_CMD_HDR_SIZE) {
-            // En Sequoia+ el descriptor llega sin preparar y no se puede leer directamente.
-            bool prepared = getKernelVersion() < KernelVersion::Sequoia || descriptor->prepare(kIODirectionOut) == kIOReturnSuccess;
-            if (prepared) {
-                descriptor->readBytes(0, hciBuf, min(descriptor->getLength(), (IOByteCount)MAX_HCI_BUF_LEN));
-                if (getKernelVersion() >= KernelVersion::Sequoia)
-                    descriptor->complete(kIODirectionOut);
-                hdr = reinterpret_cast<const HciCommandHdr *>(hciBuf);
-            }
+        length = 0;
+        // The loader owns the device and must be able to read the version and boot it.
+        if (provider && provider->metaCast("IntelBluetoothFirmware"))
+            return FunctionCast(newHostDeviceRequest, oldHostDeviceRequest)(that, provider, request, data, descriptor, length, completion, timeout);
+
+        if (dev->getProperty("FirmwareLoaded") != kOSBooleanTrue ||
+            dev->getProperty("IntelBTTransportAsleep") == kOSBooleanTrue)
+            return kIOReturnNotReady;
+
+        uint8_t buf[HCI_CMD_HDR_SIZE + 255];
+        size_t n = request.wLength;
+        if (n > sizeof(buf))
+            return kIOReturnBadArgument;
+        if (data) {
+            memcpy(buf, data, n);
+        } else {
+            if (!descriptor || descriptor->getLength() < n)
+                return kIOReturnBadArgument;
+            bool prepare = getKernelVersion() >= KernelVersion::Sequoia;
+            if (prepare && descriptor->prepare(kIODirectionOut) != kIOReturnSuccess)
+                return kIOReturnNotReady;
+            auto copied = descriptor->readBytes(0, buf, n);
+            if (prepare)
+                descriptor->complete(kIODirectionOut);
+            if (copied != n)
+                return kIOReturnUnderrun;
         }
-        if (hdr) {
-            if (hdr->opcode == HCI_OP_RESET) {
-                // Tras un reset hay que volver a enviar la direccion.
-                __atomic_store_n(&randomAddrSent, 0, __ATOMIC_SEQ_CST);
-            } else if (hdr->opcode == HCI_OP_LE_SET_SCAN_PARAM) {
-                if (__atomic_exchange_n(&randomAddrSent, 1, __ATOMIC_SEQ_CST) == 0)
-                    sendRandomAddress(that, provider, timeout);
+        const auto *cmd = reinterpret_cast<const HciCommandHdr *>(buf);
+        if (n != HCI_CMD_HDR_SIZE + static_cast<size_t>(cmd->len))
+            return kIOReturnBadArgument;
+        // BCM Download Minidriver is not an Intel firmware initialization command.
+        if (cmd->opcode == 0xfc2e && cmd->len == 0)
+            return kIOReturnUnsupported;
+        bool needsAddress = false;
+        if (cmd->opcode == HCI_OP_LE_SET_SCAN_PARAM && cmd->len == 7)
+            needsAddress = (cmd->data[5] & 1) != 0;
+        if (cmd->opcode == 0x2041 && cmd->len >= 8)
+            needsAddress = (cmd->data[0] & 1) != 0;
+        bool hostAddress = cmd->opcode == HCI_OP_LE_SET_RANDOM_ADDR && cmd->len == 6;
+        if (needsAddress || hostAddress || cmd->opcode == HCI_OP_RESET) {
+            // A parallel scan must not overtake an address write in progress.
+            if (!IOLockTryLock(scanLock))
+                return kIOReturnBusy;
+            IOReturn ret = kIOReturnSuccess;
+            if (cmd->opcode == HCI_OP_RESET)
+                dev->removeProperty(addressKey);
+            else if (needsAddress && dev->getProperty(addressKey) != kOSBooleanTrue) {
+                ret = sendRandomAddress(that, provider, request, timeout);
+                if (ret == kIOReturnSuccess)
+                    dev->setProperty(addressKey, true);
             }
-            DBGLOG(MODULE_IBTP, "opcode: 0x%04x len: %u wLength: %u async: %d", hdr->opcode, hdr->len, request.wLength, completion != nullptr);
+            if (ret == kIOReturnSuccess)
+                ret = FunctionCast(newHostDeviceRequest, oldHostDeviceRequest)(that, provider, request, data, descriptor, length, completion, timeout);
+            if (hostAddress && ret == kIOReturnSuccess)
+                dev->setProperty(addressKey, true);
+            IOLockUnlock(scanLock);
+            return ret;
         }
     }
     return FunctionCast(newHostDeviceRequest, oldHostDeviceRequest)(that, provider, request, data, descriptor, length, completion, timeout);
@@ -153,6 +181,9 @@ static KernelPatcher::KextInfo kextIOUSBHost {
 
 static void processUSBHost(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
     if (kextIOUSBHost.loadIndex != index)
+        return;
+    scanLock = IOLockAlloc();
+    if (!scanLock)
         return;
     makeRandomAddressCommand();
     KernelPatcher::RouteRequest request {

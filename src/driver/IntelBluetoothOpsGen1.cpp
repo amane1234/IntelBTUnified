@@ -41,8 +41,9 @@ setup()
      * firmware variant, revision and build number.
      */
     if (!readVersion(&ver)) {
-        XYLog("Read version failed: %d\n", __LINE__);
-        return false;
+        IOSleep(100);
+        if (!readVersion(&ver))
+            return false;
     }
     
     XYLog("read Intel version: %02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
@@ -131,8 +132,9 @@ setup()
      * every power-on boot
      */
     if (!readVersion(&ver)) {
-        XYLog("Read version failed: %d\n", __LINE__);
-        return false;
+        IOSleep(100);
+        if (!readVersion(&ver))
+            return false;
     }
     
     XYLog("Intel BT fw patch 0x%02x completed & activated\n",
@@ -158,7 +160,8 @@ exit_mfg_deactivate:
         XYLog("Exit mfg failed %d\n", __LINE__);
         return false;
     }
-    XYLog("Intel firmware patch completed and deactivated\n");
+    OSSafeReleaseNULL(fwData);
+    return false;
     
 complete:
     OSSafeReleaseNULL(fwData);
@@ -240,7 +243,7 @@ patching(OSData *fwData, const uint8_t **fw_ptr, bool *disablePatch)
      * the firmware file is corrupted and it should stop the patching
      * process.
      */
-    if (remain > HCI_COMMAND_HDR_SIZE && *fw_ptr[0] != 0x01) {
+    if (remain <= HCI_COMMAND_HDR_SIZE || *fw_ptr[0] != 0x01) {
         XYLog("Intel fw corrupted: invalid cmd read\n");
         return false;
     }
@@ -316,5 +319,6 @@ patching(OSData *fwData, const uint8_t **fw_ptr, bool *disablePatch)
         return false;
     }
     
-    return true;
+    return actRespLen == sizeof(*evt) + evt->len &&
+           memcmp(respBuf + sizeof(*evt), evtParam, evt->len) == 0;
 }

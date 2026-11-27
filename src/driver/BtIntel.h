@@ -175,6 +175,8 @@ public:
     
     bool intelVersionInfo(IntelVersion *ver);
     
+    IOReturn waitIntelNotification(uint8_t subevent, unsigned timeout);
+
     bool intelBoot(uint32_t bootAddr);
     
     bool readDebugFeatures(IntelDebugFeatures *features);

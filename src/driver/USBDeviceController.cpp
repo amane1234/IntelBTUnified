@@ -109,7 +109,7 @@ initConfiguration()
     XYLog("%s\n", __PRETTY_FUNCTION__);
     uint8_t configIndex = 0;
     uint8_t configNum = m_pDevice->getDeviceDescriptor()->bNumConfigurations;
-    if (configNum < configIndex + configNum) {
+    if (configIndex >= configNum) {
         XYLog("config num error (num: %d)\n", configNum);
         return false;
     }
@@ -225,9 +225,12 @@ interruptHandler(void *owner, void *parameter, IOReturn status, uint32_t bytesTr
     }
     
     InterruptResp *resp = (InterruptResp *)parameter;
+    IOLockLock(controller->_hciLock);
     resp->status = status;
     resp->dataLen = bytesTransferred;
-    IOLockWakeup(controller->_hciLock, controller, true);
+    resp->done = true;
+    IOLockWakeup(controller->_hciLock, resp, true);
+    IOLockUnlock(controller->_hciLock);
 }
 
 IOReturn USBDeviceController::
@@ -251,11 +254,22 @@ interruptPipeRead(void *buf, uint32_t buf_size, uint32_t *size, uint32_t timeout
     
     if (ret == kIOReturnSuccess) {
         IOLockLock(_hciLock);
-        if (IOLockSleepDeadline(_hciLock, this, deadline, THREAD_INTERRUPTIBLE) != THREAD_AWAKENED) {
+        while (!interrupResp.done) {
+            int result = IOLockSleepDeadline(_hciLock, &interrupResp, deadline, THREAD_UNINT);
+            if (!interrupResp.done && result != THREAD_AWAKENED) {
+                IOLockUnlock(_hciLock);
+                m_pInterruptReadPipe->abort(IOUSBHostIOSource::kAbortSynchronous);
+                // Even a detached pipe may have a completion already in flight.
+                IOLockLock(_hciLock);
+                while (!interrupResp.done)
+                    IOLockSleep(_hciLock, &interrupResp, THREAD_UNINT);
+                IOLockUnlock(_hciLock);
+                return kIOReturnTimeout;
+            }
+        }
+        if (interrupResp.status != kIOReturnSuccess) {
             IOLockUnlock(_hciLock);
-            m_pInterruptReadPipe->abort();
-            XYLog("%s Timeout\n", __FUNCTION__);
-            return kIOReturnTimeout;
+            return interrupResp.status;
         }
         if (interrupResp.dataLen <= 0) {
             IOLockUnlock(_hciLock);
@@ -291,7 +305,10 @@ sendHCIRequest(HciCommandHdr *cmd, uint32_t timeout)
         .wLength = (uint16_t)(HCI_COMMAND_HDR_SIZE + cmd->len)
     };
     
-    return m_pInterface->deviceRequest(request, cmd, actualLength, timeout);
+    IOReturn ret = m_pDevice->deviceRequest(m_pClient, request, cmd, actualLength, timeout);
+    if (ret == kIOReturnSuccess && actualLength != request.wLength)
+        return kIOReturnUnderrun;
+    return ret;
 }
 
 IOReturn USBDeviceController::

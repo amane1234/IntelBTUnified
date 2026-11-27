@@ -57,7 +57,8 @@ bootloaderSetup(IntelVersion *ver)
         return false;
     }
     
-    intelVersionInfo(&newVer);
+    if (!intelVersionInfo(&newVer) || newVer.fw_variant != 0x23)
+        return false;
     
 finish:
     
@@ -101,9 +102,6 @@ downloadFirmware(IntelVersion *ver, IntelBootParams *params, uint32_t *bootParam
     OSData *fwData;
     char fwname[64];
     IOReturn ior;
-    uint32_t actSize = 0;
-    uint8_t buf[CMD_BUF_MAX_SIZE];
-    HciResponse *resp = (HciResponse *)buf;
     bool firmwareMode = false;
     bool ret = true;
     
@@ -234,22 +232,13 @@ download:
      * and thus just timeout if that happens and fail the setup
      * of this device.
      */
-    memset(buf, 0, sizeof(buf));
-    ior = m_pUSBDeviceController->interruptPipeRead(resp, sizeof(buf), &actSize, 5000);
-    if (ior != kIOReturnSuccess) {
-        XYLog("waiting for firmware download done timeout\n");
+    ior = waitIntelNotification(0x06, 5000);
+    ret = ior == kIOReturnSuccess;
+    if (!ret) {
+        XYLog("Intel firmware download notification failed: %d\n", ior);
         resetToBootloader();
-        ret = false;
-        goto done;
     }
-    
-    if (resp->evt.evt == 0xff && resp->numCommands == 0x06) {
-        XYLog("Notify: Firmware download done\n");
-        goto done;
-    }
-    
-    ret = false;
-    
+
 done:
     OSSafeReleaseNULL(fwData);
     return ret;

@@ -54,6 +54,8 @@ public:
     
 private:
     bool fail();
+    IONotifier *wakeNotifier {nullptr};
+    unsigned long lastPowerState {~0UL};
     BTType currentType {kTypeGen2};
     BtIntel *m_pBTIntel {nullptr};
     IOUSBHostDevice* m_pDevice {nullptr};

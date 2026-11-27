@@ -26,10 +26,10 @@ initWithDevice(IOService *client, IOUSBHostDevice *dev)
     }
     
     m_pUSBDeviceController = new USBDeviceController();
-    if (!m_pUSBDeviceController->init(client, dev)) {
+    if (!m_pUSBDeviceController || !m_pUSBDeviceController->init(client, dev)) {
         return false;
     }
-    if (!m_pUSBDeviceController->initConfiguration()) {
+    if (!m_pUSBDeviceController || !m_pUSBDeviceController->initConfiguration()) {
         return false;
     }
     if (!m_pUSBDeviceController->findInterface()) {
@@ -52,17 +52,7 @@ free()
 bool BtIntel::
 intelSendHCISync(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, uint32_t *size, int timeout)
 {
-//    XYLog("%s cmd: 0x%02x len: %d\n", __PRETTY_FUNCTION__, cmd->opcode, cmd->len);
-    IOReturn ret;
-    if ((ret = m_pUSBDeviceController->sendHCIRequest(cmd, timeout)) != kIOReturnSuccess) {
-        XYLog("%s sendHCIRequest failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
-        return false;
-    }
-    if ((ret = m_pUSBDeviceController->interruptPipeRead(event, eventBufSize, size, timeout)) != kIOReturnSuccess) {
-        XYLog("%s interruptPipeRead failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
-        return false;
-    }
-    return true;
+    return intelSendHCISyncEvent(cmd, event, eventBufSize, size, HCI_EV_CMD_COMPLETE, timeout);
 }
 
 bool BtIntel::
@@ -73,16 +63,41 @@ intelSendHCISyncEvent(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, ui
         XYLog("%s sendHCIRequest failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
         return false;
     }
-    do {
-        ret = m_pUSBDeviceController->interruptPipeRead(event, eventBufSize, size, timeout);
-        if (ret != kIOReturnSuccess) {
-            XYLog("%s interruptPipeRead failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
+    uint8_t packet[2 + 255];
+    uint64_t deadline;
+    clock_interval_to_deadline(timeout, kMillisecondScale, &deadline);
+    for (unsigned skipped = 0; skipped < 16; ++skipped) {
+        uint64_t now = mach_absolute_time(), ns;
+        if (now >= deadline)
             break;
+        absolutetime_to_nanoseconds(deadline - now, &ns);
+        uint32_t n = 0;
+        ret = m_pUSBDeviceController->interruptPipeRead(packet, sizeof(packet), &n,
+                                                       (ns + 999999) / 1000000);
+        if (ret != kIOReturnSuccess || n < 2 || n != 2U + packet[1])
+            return false;
+        bool complete = packet[0] == HCI_EV_CMD_COMPLETE;
+        bool status = packet[0] == HCI_EV_CMD_STATUS;
+        if (complete || status) {
+            if (n < 6 || (status && n != 6))
+                return false;
+            unsigned offset = complete ? 3 : 4;
+            if ((packet[offset] | (packet[offset + 1] << 8)) != OSSwapLittleToHostInt16(cmd->opcode))
+                continue;
+            if (packet[complete ? 5 : 2])
+                return false;
         }
-        if (*(uint8_t *)event == syncEvent) {
-            return true;
+        if (packet[0] != syncEvent)
+            continue;
+        if (event) {
+            if (n > eventBufSize)
+                return false;
+            memcpy(event, packet, n);
         }
-    } while (true);
+        if (size)
+            *size = n;
+        return true;
+    }
     return false;
 }
 
@@ -184,13 +199,39 @@ intelVersionInfo(IntelVersion *ver)
     return true;
 }
 
+IOReturn BtIntel::
+waitIntelNotification(uint8_t subevent, unsigned timeout)
+{
+    uint8_t packet[257];
+    uint64_t deadline;
+    clock_interval_to_deadline(timeout, kMillisecondScale, &deadline);
+    for (unsigned skipped = 0; skipped < 16; ++skipped) {
+        uint64_t now = mach_absolute_time(), ns;
+        if (now >= deadline)
+            break;
+        absolutetime_to_nanoseconds(deadline - now, &ns);
+        uint32_t n = 0;
+        auto ret = m_pUSBDeviceController->interruptPipeRead(packet, sizeof(packet), &n,
+                                                             (ns + 999999) / 1000000);
+        if (ret != kIOReturnSuccess)
+            return ret;
+        if (n < 2 || n != 2U + packet[1])
+            return kIOReturnError;
+        if (packet[0] != 0xff || n < 3 || packet[2] != subevent)
+            continue;
+        if (subevent == 0x02)
+            return n == 9 ? kIOReturnSuccess : kIOReturnError;
+        // Secure Send Result contains result, opcode (little endian), and status.
+        if (n != 7 || packet[3] || packet[6])
+            return kIOReturnError;
+        return kIOReturnSuccess;
+    }
+    return kIOReturnTimeout;
+}
+
 bool BtIntel::
 intelBoot(uint32_t bootAddr)
 {
-    uint8_t buf[CMD_BUF_MAX_SIZE];
-    uint32_t actLen = 0;
-    HciResponse *resp = (HciResponse *)buf;
-    
     if (!sendIntelReset(bootAddr)) {
         XYLog("Intel Soft Reset failed\n");
         resetToBootloader();
@@ -204,20 +245,10 @@ intelBoot(uint32_t bootAddr)
      * 1 second. However if that happens, then just fail the setup
      * since something went wrong.
      */
-    IOReturn ret = m_pUSBDeviceController->interruptPipeRead(buf, sizeof(buf), &actLen, 1000);
-    if (ret != kIOReturnSuccess || actLen <= 0) {
-        XYLog("Intel boot failed\n");
-        if (ret == kIOReturnTimeout) {
-            XYLog("Reset to bootloader\n");
-            resetToBootloader();
-        }
-        return false;
-    }
-    if (resp->evt.evt == 0xff && resp->numCommands == 0x02) {
-        XYLog("Notify: Device reboot done\n");
-        return true;
-    }
-    return false;
+    IOReturn ret = waitIntelNotification(0x02, 1000);
+    if (ret == kIOReturnTimeout)
+        resetToBootloader();
+    return ret == kIOReturnSuccess;
 }
 
 bool BtIntel::

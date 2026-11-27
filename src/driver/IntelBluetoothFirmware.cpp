@@ -18,6 +18,8 @@
 #include "linux.h"
 #include "Log.h"
 #include "Devices.h"
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 
 #include "IntelBluetoothOpsGen1.hpp"
 #include "IntelBluetoothOpsGen2.hpp"
@@ -37,6 +39,21 @@ static IOPMPowerState myTwoStates[2] =
     {1, kIOPMPowerOff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
     {1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0}
 };
+
+static IOReturn capabilityChanged(void *target, void *, UInt32 message, IOService *, void *arg, vm_size_t)
+{
+    if (message == kIOMessageSystemCapabilityChange && arg) {
+        const auto *change = static_cast<IOPMSystemCapabilityChangeParameters *>(arg);
+        if (change->changeFlags & kIOPMSystemCapabilityDidChange) {
+            auto service = static_cast<IntelBluetoothFirmware *>(target);
+            const char *phase = "Sleep";
+            if (change->toCapabilities & kIOPMSystemCapabilityCPU)
+                phase = change->toCapabilities & kIOPMSystemCapabilityGraphics ? "FullWake" : "DarkWake";
+            service->setProperty("IntelBTSystemWakeState", phase);
+        }
+    }
+    return kIOReturnSuccess;
+}
 
 bool IntelBluetoothFirmware::init(OSDictionary *dictionary)
 {
@@ -70,6 +87,8 @@ bool IntelBluetoothFirmware::start(IOService *provider)
         XYLog("Driver Start fail, not usb device\n");
         return false;
     }
+    m_pDevice->setProperty("FirmwareLoaded", false);
+    m_pDevice->removeProperty("IntelBTRandomAddressSent");
     PMinit();
     m_pmStarted = true;
     registerPowerDriver(this, myTwoStates, 2);
@@ -98,8 +117,11 @@ bool IntelBluetoothFirmware::start(IOService *provider)
         return fail();
     }
     m_pBTIntel->getFirmwareName(fwName, sizeof(fwName));
+    // Close the firmware pipes before allowing the host to submit its first command.
+    OSSafeReleaseNULL(m_pBTIntel);
     publishReg(true, fwName);
     cleanUp();
+    wakeNotifier = registerPrioritySleepWakeInterest(capabilityChanged, this);
     return true;
 }
 
@@ -129,6 +151,16 @@ void IntelBluetoothFirmware::cleanUp()
 
 IOReturn IntelBluetoothFirmware::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
 {
+    if (whatDevice == this && powerStateOrdinal <= kMyOnPowerState &&
+        powerStateOrdinal != lastPowerState) {
+        lastPowerState = powerStateOrdinal;
+        if (auto dev = getProvider()) {
+            bool asleep = powerStateOrdinal == kMyOffPowerState;
+            dev->setProperty("IntelBTTransportAsleep", asleep);
+            if (asleep)
+                dev->removeProperty("IntelBTRandomAddressSent");
+        }
+    }
     return IOPMAckImplied;
 }
 
@@ -139,6 +171,11 @@ void IntelBluetoothFirmware::stop(IOService *provider)
         PMstop();
         m_pmStarted = false;
     }
+    if (wakeNotifier) {
+        wakeNotifier->remove();
+        wakeNotifier = nullptr;
+    }
+    provider->setProperty("FirmwareLoaded", false);
     super::stop(provider);
 }
 
