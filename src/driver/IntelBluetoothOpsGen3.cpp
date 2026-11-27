@@ -302,9 +302,10 @@ downloadFirmware(IntelVersionTLV *ver, uint32_t *bootParams)
         }
         
         /* When FW download fails, send Intel Reset to retry
-         * FW download.
+         * FW download. The device re-enumerates, so this attempt failed.
          */
         resetToBootloader();
+        ret = false;
         goto done;
     }
     
@@ -397,9 +398,13 @@ downloadFirmwareData(IntelVersionTLV *ver, OSData *fwData, uint32_t *bootParams,
         }
         
     } else if (hwVariant >= 0x17) {
+        if (fwData->getLength() < RSA_HEADER_LEN + ECDSA_HEADER_LEN) {
+            XYLog("Invalid size of ECDSA firmware file (%zu)\n", (size_t)fwData->getLength());
+            return kIOReturnError;
+        }
         /* Check if CSS header for ECDSA follows the RSA header */
         if (((uint8_t *)fwData->getBytesNoCopy())[ECDSA_OFFSET] != 0x06)
-            return -EINVAL;
+            return kIOReturnError;
         
         /* Check if the CSS Header version is ECDSA(0x00020000) */
         cssHeaderVer = get_unaligned_le32((uint8_t *)fwData->getBytesNoCopy() + ECDSA_OFFSET + CSS_HEADER_OFFSET);
@@ -426,7 +431,14 @@ downloadFirmwareData(IntelVersionTLV *ver, OSData *fwData, uint32_t *bootParams,
             if (!downloadFirmwarePayload(fwData, RSA_HEADER_LEN + ECDSA_HEADER_LEN)) {
                 return kIOReturnError;
             }
+        } else {
+            // Nothing would be sent and the setup would only time out waiting for the result.
+            XYLog("Unsupported secure boot engine type (%d)\n", sbeType);
+            return kIOReturnUnsupported;
         }
+    } else {
+        XYLog("Unsupported hardware variant for TLV download (0x%x)\n", hwVariant);
+        return kIOReturnUnsupported;
     }
     
     return kIOReturnSuccess;
@@ -726,10 +738,3 @@ shutdown()
     return true;
 }
 
-bool IntelBluetoothOpsGen3::
-getFirmwareName(char *fwname, size_t len)
-{
-    strncpy(fwname, this->loadedFirmwareName, len - 1);
-    fwname[len - 1] = '\0';
-    return true;
-}

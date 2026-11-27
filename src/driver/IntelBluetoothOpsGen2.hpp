@@ -48,7 +48,8 @@ private:
     
     bool downloadFirmware(IntelVersion *ver, IntelBootParams *params, uint32_t *bootParams);
     
-private:
+protected:
+    // Shared with Gen3, which also runs the legacy bootloader setup for Gen2 chips.
     char loadedFirmwareName[64];
     
 };

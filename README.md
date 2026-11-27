@@ -95,7 +95,9 @@ Run `make clean` when you change `FW`. To pick another firmware, `FW` takes spac
 
 - **HCI patch (IntelBTPatcher):** it only acts on HCI commands from the Intel controllers in `devices.txt` (it used to inspect requests
   from *any* USB device); the random BLE address is generated per boot (it was a constant shared by every machine); lengths are
-  validated (underflow in `wLength - 3`); atomic state; no descriptor leak; macOS ≤ 11 support removed.
+  validated (underflow in `wLength - 3`); no descriptor leak; macOS ≤ 11 support removed. The address is sent only when a scan
+  (legacy or extended) uses a random own address and the host has not set one, once per device until the next `HCI_Reset` or sleep,
+  under a lock. Host commands are refused until the firmware is loaded and while the transport is asleep.
 - **`bluetoothd`/`BlueTool` patches (BlueToolFixup):** the same ones, and each logs a line the first time it is applied, so a pattern that
   stops matching after a macOS update shows up instead of failing silently.
 - **`bluetoothd` crash loop (Bluetooth turning itself on and off):** the patches are written into the file's page cache, and
@@ -106,6 +108,10 @@ Run `make clean` when you change `FW`. To pick another firmware, `FW` takes spac
 - **Firmware driver:** a leaked `IOMemoryDescriptor` on every successful bulk write; `start()` error paths (PMstop, closing the device,
   the wrong `stop(this)` call); a leaked reference on `fw_name`; chip generation now taken from `devices.txt`; the uncompressed firmware size is
   stored when packaging instead of assuming 4×; its own `_start`/`_stop` removed, which overrode the ones from `libkmod`.
+  HCI events are matched to the command by opcode and status, vendor notifications by subevent, and an interrupt read that times out
+  waits for its aborted completion. A failed firmware download after "reset to bootloader" now fails the setup (it reported success while
+  the chip re-enumerated); the device is closed before `FirmwareLoaded` is published; `fw_name` is right for Gen2 chips (Gen3 class
+  shadowed it); bounds checks on firmware, DDC and TLV parsing (a DDC length of 255 looped forever and overflowed the command buffer).
 - **Packaging:** a single bundle and a generated `Info.plist`; reproducible builds without Xcode.
 
 ## Layout

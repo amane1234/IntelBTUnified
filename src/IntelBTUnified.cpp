@@ -195,7 +195,7 @@ static void processUSBHost(KernelPatcher &patcher, size_t index, mach_vm_address
     if (patcher.getError() == KernelPatcher::Error::NoError) {
         SYSLOG(MODULE_IBTP, "routed %s", request.symbol);
     } else {
-        SYSLOG(MODULE_IBTP, "failed to resolve %s, error = %d", request.symbol, patcher.getError());
+        SYSLOG(MODULE_IBTP, "failed to resolve %s, error = %d", request.symbol, static_cast<int>(patcher.getError()));
         patcher.clearError();
     }
 }

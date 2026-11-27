@@ -95,7 +95,10 @@ Haz `make clean` al cambiar `FW`. Para elegir otro firmware, `FW` acepta patrone
 
 - **Parche HCI (IntelBTPatcher):** solo actúa sobre comandos HCI de controladores Intel de `devices.txt` (antes inspeccionaba las
   peticiones de *cualquier* dispositivo USB); la dirección aleatoria BLE se genera por arranque (antes era una constante igual en todas
-  las máquinas); se validan longitudes (underflow en `wLength - 3`); estado atómico; sin fuga del descriptor; eliminado el soporte de macOS ≤ 11.
+  las máquinas); se validan longitudes (underflow en `wLength - 3`); sin fuga del descriptor; eliminado el soporte de macOS ≤ 11. La
+  dirección solo se envía cuando un escaneo (normal o extendido) usa dirección propia aleatoria y el host no ha puesto una, una vez por
+  dispositivo hasta el siguiente `HCI_Reset` o reposo, bajo un lock. Los comandos del host se rechazan hasta que el firmware está cargado
+  y mientras el transporte duerme.
 - **Parches de `bluetoothd`/`BlueTool` (BlueToolFixup):** los mismos, y cada uno deja una línea en el log la primera vez que se aplica,
   de modo que un patrón que deje de coincidir tras actualizar macOS se nota en lugar de fallar en silencio.
 - **Bucle de crashes de `bluetoothd` (el Bluetooth se enciende y apaga solo):** los parches se escriben en la caché de páginas del
@@ -107,6 +110,11 @@ Haz `make clean` al cambiar `FW`. Para elegir otro firmware, `FW` acepta patrone
 - **Driver de firmware:** fuga de un `IOMemoryDescriptor` en cada escritura bulk correcta; caminos de error de `start()` (PMstop, cierre
   del dispositivo, `stop(this)` incorrecto); referencia perdida en `fw_name`; generación del chip según `devices.txt`; el tamaño del
   firmware descomprimido se guarda al empaquetar en vez de suponer 4×; se quita el `_start`/`_stop` propio, que pisaba los de `libkmod`.
+  Los eventos HCI se emparejan con el comando por opcode y estado, las notificaciones del fabricante por subevento, y una lectura de
+  interrupción que vence espera a su completion abortada. Una descarga de firmware fallida tras el "reset al bootloader" hace fallar la
+  configuración (antes devolvía éxito mientras el chip se reenumeraba); el dispositivo se cierra antes de publicar `FirmwareLoaded`;
+  `fw_name` es correcto en chips Gen2 (la clase Gen3 lo ocultaba); comprobación de límites al leer firmware, DDC y TLV (un DDC de
+  longitud 255 entraba en bucle infinito y desbordaba el búfer del comando).
 - **Empaquetado:** un solo bundle y un solo `Info.plist` generado; compilación reproducible sin Xcode.
 
 ## Estructura

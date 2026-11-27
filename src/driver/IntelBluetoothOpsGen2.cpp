@@ -215,9 +215,10 @@ download:
         }
         
         /* When FW download fails, send Intel Reset to retry
-         * FW download.
+         * FW download. The device re-enumerates, so this attempt failed.
          */
         resetToBootloader();
+        ret = false;
         goto done;
     }
     
@@ -362,10 +363,24 @@ downloadFirmwarePayload(OSData *fwData, size_t offset)
     uint32_t frag_len;
     bool ret = true;
     const uint8_t *fw_ptr = (uint8_t *)fwData->getBytesNoCopy() + offset;
+    const uint8_t *fw_end = (uint8_t *)fwData->getBytesNoCopy() + fwData->getLength();
     frag_len = 0;
     
-    while (fw_ptr - (uint8_t *)fwData->getBytesNoCopy() < fwData->getLength()) {
+    while (fw_ptr < fw_end) {
+        size_t remain = fw_end - fw_ptr;
+        
+        /* Ensure the header and then the whole command fit before using them */
+        if (frag_len + sizeof(HciCommandHdr) > remain) {
+            XYLog("Firmware buffer overrun at header (frag_len %u, remain %zu)\n", frag_len, remain);
+            ret = false;
+            goto done;
+        }
         HciCommandHdr *cmd = (HciCommandHdr *)(fw_ptr + frag_len);
+        if (frag_len + sizeof(*cmd) + cmd->len > remain) {
+            XYLog("Firmware buffer overrun at payload (frag_len %u, plen %u, remain %zu)\n", frag_len, cmd->len, remain);
+            ret = false;
+            goto done;
+        }
         
         frag_len += sizeof(*cmd) + cmd->len;
         
@@ -398,16 +413,22 @@ bool IntelBluetoothOpsGen2::
 firmwareVersion(uint8_t num, uint8_t ww, uint8_t yy, OSData *fwData, uint32_t *bootAddr)
 {
     const uint8_t *fw_ptr = (const uint8_t *)fwData->getBytesNoCopy();
+    const uint8_t *fw_end = fw_ptr + fwData->getLength();
     
-    while (fw_ptr - (uint8_t *)fwData->getBytesNoCopy() < fwData->getLength()) {
+    while (fw_ptr < fw_end) {
+        if ((size_t)(fw_end - fw_ptr) < sizeof(FWCommandHdr))
+            break;
         FWCommandHdr *cmd = (FWCommandHdr *)(fw_ptr);
+        if ((size_t)(fw_end - fw_ptr) < sizeof(*cmd) + cmd->len)
+            break;
 
         /* Each SKU has a different reset parameter to use in the
          * HCI_Intel_Reset command and it is embedded in the firmware
          * data. So, instead of using static value per SKU, check
          * the firmware data and save it for later use.
          */
-        if (OSSwapLittleToHostConstInt16(cmd->opcode) == CMD_WRITE_BOOT_PARAMS) {
+        if (OSSwapLittleToHostConstInt16(cmd->opcode) == CMD_WRITE_BOOT_PARAMS &&
+            cmd->len >= sizeof(struct cmd_write_boot_params)) {
             struct cmd_write_boot_params *params;
 
             params = (struct cmd_write_boot_params *)(fw_ptr + sizeof(*cmd));

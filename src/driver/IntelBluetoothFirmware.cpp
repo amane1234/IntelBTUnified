@@ -117,24 +117,25 @@ bool IntelBluetoothFirmware::start(IOService *provider)
         return fail();
     }
     m_pBTIntel->getFirmwareName(fwName, sizeof(fwName));
-    // Close the firmware pipes before allowing the host to submit its first command.
-    OSSafeReleaseNULL(m_pBTIntel);
-    publishReg(true, fwName);
+    // Close the firmware pipes and the device before allowing the host to submit its
+    // first command: FirmwareLoaded is what lets the HCI hook pass host commands.
+    IOUSBHostDevice *dev = m_pDevice;
     cleanUp();
+    publishReg(dev, true, fwName);
     wakeNotifier = registerPrioritySleepWakeInterest(capabilityChanged, this);
     return true;
 }
 
-void IntelBluetoothFirmware::publishReg(bool isSucceed, const char *fwName)
+void IntelBluetoothFirmware::publishReg(IOUSBHostDevice *dev, bool isSucceed, const char *fwName)
 {
-    m_pDevice->setProperty("FirmwareLoaded", isSucceed);
     // Tras un reinicio sin cortar la alimentacion el chip conserva el firmware y no se descarga
     // nada: el nombre queda vacio.
     if (isSucceed)
         setProperty("fw_name", fwName[0] ? fwName : "(already running)");
     // Monterey+
     if (version_major >= 21)
-        m_pDevice->setName("Bluetooth USB Host Controller");
+        dev->setName("Bluetooth USB Host Controller");
+    dev->setProperty("FirmwareLoaded", isSucceed);
 }
 
 void IntelBluetoothFirmware::cleanUp()

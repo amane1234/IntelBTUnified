@@ -50,7 +50,7 @@ public:
     
     void cleanUp();
     
-    void publishReg(bool isSucceed, const char *fwName);
+    void publishReg(IOUSBHostDevice *dev, bool isSucceed, const char *fwName);
     
 private:
     bool fail();

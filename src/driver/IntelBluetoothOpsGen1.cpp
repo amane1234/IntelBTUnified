@@ -158,10 +158,13 @@ exit_mfg_deactivate:
      */
     if (!exitMfg(true, false)) {
         XYLog("Exit mfg failed %d\n", __LINE__);
+        OSSafeReleaseNULL(fwData);
         return false;
     }
-    OSSafeReleaseNULL(fwData);
-    return false;
+    /* Like Linux (btintel_legacy_rom_setup), the controller keeps working
+     * with its ROM firmware, so this is not a setup failure.
+     */
+    XYLog("Intel firmware patch completed and deactivated\n");
     
 complete:
     OSSafeReleaseNULL(fwData);

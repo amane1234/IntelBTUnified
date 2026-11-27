@@ -79,11 +79,15 @@ intelSendHCISyncEvent(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, ui
         bool complete = packet[0] == HCI_EV_CMD_COMPLETE;
         bool status = packet[0] == HCI_EV_CMD_STATUS;
         if (complete || status) {
-            if (n < 6 || (status && n != 6))
+            // Command Complete without return parameters (e.g. the NOP the controller
+            // sends after a reset) is 5 bytes; Command Status is always 6.
+            if (n < 5 || (status && n != 6))
                 return false;
             unsigned offset = complete ? 3 : 4;
             if ((packet[offset] | (packet[offset + 1] << 8)) != OSSwapLittleToHostInt16(cmd->opcode))
                 continue;
+            if (complete && n < 6)
+                return false;
             if (packet[complete ? 5 : 2])
                 return false;
         }
@@ -219,12 +223,19 @@ waitIntelNotification(uint8_t subevent, unsigned timeout)
             return kIOReturnError;
         if (packet[0] != 0xff || n < 3 || packet[2] != subevent)
             continue;
-        if (subevent == 0x02)
-            return n == 9 ? kIOReturnSuccess : kIOReturnError;
-        // Secure Send Result contains result, opcode (little endian), and status.
-        if (n != 7 || packet[3] || packet[6])
-            return kIOReturnError;
-        return kIOReturnSuccess;
+        // Like Linux (btintel_bootup / btintel_secure_send_result), a notification
+        // with an unexpected size is ignored instead of failing the setup.
+        if (subevent == 0x02) {
+            // Bootup: zero, num_cmds, source, reset_type, reset_reason, ddc_status.
+            if (n != 3 + sizeof(IntelBootUp))
+                continue;
+            return kIOReturnSuccess;
+        }
+        // Secure Send Result: result, opcode (little endian), status. Only the
+        // result decides whether the image was accepted.
+        if (n != 3 + sizeof(IntelSecureSendResult))
+            continue;
+        return packet[3] ? kIOReturnError : kIOReturnSuccess;
     }
     return kIOReturnTimeout;
 }
@@ -254,8 +265,7 @@ intelBoot(uint32_t bootAddr)
 bool BtIntel::
 loadDDCConfig(const char *ddcFileName)
 {
-    const uint8_t *fw_ptr;
-    uint8_t buf[CMD_BUF_MAX_SIZE];
+    uint8_t buf[sizeof(HciCommandHdr) + 255];
     HciCommandHdr *cmd = (HciCommandHdr *)buf;
     
     OSData *fwData = requestFirmwareData(ddcFileName);
@@ -267,19 +277,29 @@ loadDDCConfig(const char *ddcFileName)
     
     XYLog("Load DDC config: %s %d\n", ddcFileName, fwData->getLength());
     
-    fw_ptr = (uint8_t *)fwData->getBytesNoCopy();
+    const uint8_t *fw_ptr = (const uint8_t *)fwData->getBytesNoCopy();
+    const uint8_t *fw_end = fw_ptr + fwData->getLength();
     
     /* DDC file contains one or more DDC structure which has
      * Length (1 byte), DDC ID (2 bytes), and DDC value (Length - 2).
      */
-    while (fwData->getLength() > fw_ptr - (uint8_t *)fwData->getBytesNoCopy()) {
-        uint8_t cmd_plen = fw_ptr[0] + sizeof(uint8_t);
+    while (fw_ptr < fw_end) {
+        // The whole structure, length byte included, is the command parameter. A length
+        // of 255 does not fit in one command (and used to wrap to 0: endless loop).
+        size_t cmd_plen = (size_t)fw_ptr[0] + sizeof(uint8_t);
+        if (fw_ptr[0] < 2 || cmd_plen > 255 || cmd_plen > (size_t)(fw_end - fw_ptr)) {
+            XYLog("DDC file corrupted at offset %u\n",
+                  (unsigned)(fw_ptr - (const uint8_t *)fwData->getBytesNoCopy()));
+            OSSafeReleaseNULL(fwData);
+            return false;
+        }
 
         cmd->opcode = OSSwapHostToLittleInt16(0xfc8b);
-        cmd->len = cmd_plen;
-        memcpy(cmd->data, fw_ptr, cmd->len);
+        cmd->len = (uint8_t)cmd_plen;
+        memcpy(cmd->data, fw_ptr, cmd_plen);
         if (!intelSendHCISync(cmd, NULL, 0, NULL, HCI_INIT_TIMEOUT)) {
             XYLog("Failed to send Intel_Write_DDC\n");
+            OSSafeReleaseNULL(fwData);
             return false;
         }
 
