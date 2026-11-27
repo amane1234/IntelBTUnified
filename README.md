@@ -104,7 +104,8 @@ Run `make clean` when you change `FW`. To pick another firmware, `FW` takes spac
   from *any* USB device); the random BLE address is generated per boot (it was a constant shared by every machine); lengths are
   validated (underflow in `wLength - 3`); no descriptor leak; macOS ≤ 11 support removed. The address is sent only when a scan
   (legacy or extended) uses a random own address and the host has not set one, once per device until the next `HCI_Reset` or sleep,
-  under a lock. Host commands are refused until the firmware is loaded and while the transport is asleep.
+  under a lock. Host commands are refused only until the firmware of a newly attached device is loaded; sleep and wake traffic passes untouched
+  (a controller that loses power re-enumerates and is loaded again).
 - **`bluetoothd`/`BlueTool` patches (BlueToolFixup):** the same ones, and each logs a line the first time it is applied at a place, so a
   pattern that stops matching after a macOS update shows up instead of failing silently; the `btlfx-patched` property counts them.
   `-btlfxallowanyaddr` used to overwrite the `call` displacement it masks with zeros (no replace mask). The opt-in `-btlfxa2dpcheck` and

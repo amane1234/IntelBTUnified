@@ -290,21 +290,10 @@ static IOReturn newHostDeviceRequest(void *that, IOService *provider, StandardUS
             return FunctionCast(newHostDeviceRequest, oldHostDeviceRequest)(that, provider, request, data, descriptor, length, completion, timeout);
 
         if (dev->isInactive()) return kIOReturnNoDevice;
-        if (dev->getProperty("IntelBTTransportAsleep") == kOSBooleanTrue)
+        // Only while the loader has not finished this device (it is published once, in start()).
+        // Sleep and wake never clear it: the transport's suspend/resume commands must reach the chip.
+        if (dev->getProperty("FirmwareLoaded") != kOSBooleanTrue)
             return kIOReturnNotReady;
-        if (dev->getProperty("FirmwareLoaded") != kOSBooleanTrue) {
-            auto children = dev->getChildIterator(gIOServicePlane);
-            if (children) {
-                while (auto child = children->getNextObject()) {
-                    if (auto loader = OSDynamicCast(IntelBluetoothFirmware, child)) {
-                        loader->retryVerification();
-                        break;
-                    }
-                }
-                children->release();
-            }
-            return kIOReturnNotReady;
-        }
 
         uint8_t buf[HCI_CMD_HDR_SIZE + 255];
         size_t n = request.wLength;

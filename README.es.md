@@ -104,8 +104,9 @@ Haz `make clean` al cambiar `FW`. Para elegir otro firmware, `FW` acepta patrone
   peticiones de *cualquier* dispositivo USB); la dirección aleatoria BLE se genera por arranque (antes era una constante igual en todas
   las máquinas); se validan longitudes (underflow en `wLength - 3`); sin fuga del descriptor; eliminado el soporte de macOS ≤ 11. La
   dirección solo se envía cuando un escaneo (normal o extendido) usa dirección propia aleatoria y el host no ha puesto una, una vez por
-  dispositivo hasta el siguiente `HCI_Reset` o reposo, bajo un lock. Los comandos del host se rechazan hasta que el firmware está cargado
-  y mientras el transporte duerme.
+  dispositivo hasta el siguiente `HCI_Reset` o reposo, bajo un lock. Los comandos del host solo se rechazan hasta que se carga el
+  firmware de un dispositivo recién conectado; el tráfico de reposo y reactivación pasa intacto (un controlador que pierde la
+  alimentación se reenumera y se vuelve a cargar).
 - **Parches de `bluetoothd`/`BlueTool` (BlueToolFixup):** los mismos, y cada uno deja una línea en el log la primera vez que se aplica
   en un sitio, de modo que un patrón que deje de coincidir tras actualizar macOS se nota en lugar de fallar en silencio; la propiedad
   `btlfx-patched` los cuenta. `-btlfxallowanyaddr` sobrescribía con ceros el desplazamiento del `call` que enmascara (sin máscara de
