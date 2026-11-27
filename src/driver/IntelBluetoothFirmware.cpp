@@ -18,6 +18,9 @@
 #include "linux.h"
 #include "Log.h"
 #include "Devices.h"
+#include <kern/thread.h>
+
+void invalidateIntelEvents(IOUSBHostDevice *, bool);
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 
@@ -47,8 +50,12 @@ static IOReturn capabilityChanged(void *target, void *, UInt32 message, IOServic
 {
     if (message == kIOMessageSystemCapabilityChange && arg) {
         const auto *change = static_cast<IOPMSystemCapabilityChangeParameters *>(arg);
+        if ((change->changeFlags & kIOPMSystemCapabilityWillChange) &&
+            !(change->toCapabilities & kIOPMSystemCapabilityGraphics))
+            static_cast<IntelBluetoothFirmware *>(target)->updateCapabilities(change->toCapabilities);
         if (change->changeFlags & kIOPMSystemCapabilityDidChange) {
             auto service = static_cast<IntelBluetoothFirmware *>(target);
+            service->updateCapabilities(change->toCapabilities);
             const char *phase = "Sleep";
             if (change->toCapabilities & kIOPMSystemCapabilityCPU)
                 phase = change->toCapabilities & kIOPMSystemCapabilityGraphics ? "FullWake" : "DarkWake";
@@ -61,11 +68,14 @@ static IOReturn capabilityChanged(void *target, void *, UInt32 message, IOServic
 bool IntelBluetoothFirmware::init(OSDictionary *dictionary)
 {
     XYLog("Driver init()\n");
-    return super::init(dictionary);
+    if (!super::init(dictionary)) return false;
+    stateLock = IOLockAlloc();
+    return stateLock != nullptr;
 }
 
 void IntelBluetoothFirmware::free() {
     XYLog("Driver free()\n");
+    if (stateLock) IOLockFree(stateLock);
     super::free();
 }
 
@@ -73,6 +83,7 @@ void IntelBluetoothFirmware::free() {
 // asi que aqui hay que deshacer PMinit y cerrar el dispositivo nosotros.
 bool IntelBluetoothFirmware::fail()
 {
+    invalidateIntelEvents(m_pDevice, true);
     cleanUp();
     if (m_pmStarted) {
         PMstop();
@@ -119,12 +130,22 @@ bool IntelBluetoothFirmware::start(IOService *provider)
         m_pDevice->setProperty("FirmwareLoaded", false);
         return fail();
     }
+    if (currentType == kTypeGen1) {
+        IntelVersion baseline {};
+        if (!m_pBTIntel->readVersion(&baseline) || baseline.hw_platform != 0x37)
+            return fail();
+        gen1Baseline = baseline;
+    }
     m_pBTIntel->getFirmwareName(fwName, sizeof(fwName));
     // Close the firmware pipes and the device before allowing the host to submit its
     // first command: FirmwareLoaded is what lets the HCI hook pass host commands.
     IOUSBHostDevice *dev = m_pDevice;
     cleanUp();
-    publishReg(dev, true, fwName);
+    IOLockLock(stateLock);
+    started = true;
+    publishReg(dev, !needsVerify && !terminating, fwName);
+    scheduleVerification(dev);
+    IOLockUnlock(stateLock);
     wakeNotifier = registerPrioritySleepWakeInterest(capabilityChanged, this);
     return true;
 }
@@ -153,24 +174,149 @@ void IntelBluetoothFirmware::cleanUp()
     }
 }
 
-IOReturn IntelBluetoothFirmware::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
+struct IntelBluetoothFirmware::WakeJob {
+    IntelBluetoothFirmware *service;
+    IOUSBHostDevice *dev;
+    uint64_t generation;
+};
+
+// Called with stateLock held. USB transactions must run outside PM and port workloops.
+void IntelBluetoothFirmware::scheduleVerification(IOUSBHostDevice *dev)
 {
-    if (whatDevice == this && powerStateOrdinal <= kMyOnPowerState &&
-        powerStateOrdinal != lastPowerState) {
-        lastPowerState = powerStateOrdinal;
-        if (auto dev = getProvider()) {
-            bool asleep = powerStateOrdinal == kMyOffPowerState;
-            dev->setProperty("IntelBTTransportAsleep", asleep);
-            if (asleep)
-                dev->removeProperty("IntelBTRandomAddressSent");
-        }
+    if (!dev || !started || terminating || !needsVerify || !fullWake || pending ||
+        lastPowerState == kMyOffPowerState)
+        return;
+    auto job = static_cast<WakeJob *>(IOMalloc(sizeof(WakeJob)));
+    if (!job) return;
+    *job = {this, dev, generation};
+    retain();
+    dev->retain();
+    pending = true;
+    thread_t thread;
+    if (kernel_thread_start(verifyWake, job, &thread) == KERN_SUCCESS) {
+        thread_deallocate(thread);
+        return;
     }
+    pending = false;
+    dev->release();
+    release();
+    IOFree(job, sizeof(*job));
+}
+
+void IntelBluetoothFirmware::verifyWake(void *context, wait_result_t)
+{
+    auto job = static_cast<WakeJob *>(context);
+    auto self = job->service;
+    auto dev = job->dev;
+    bool verified = false;
+    bool current = false;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        IOLockLock(self->stateLock);
+        current = !self->terminating && self->fullWake && self->generation == job->generation;
+        IOLockUnlock(self->stateLock);
+        if (!current || dev->isInactive()) break;
+        if (dev->open(self)) {
+            auto ops = new IntelBluetoothOpsGen3();
+            if (ops && ops->initWithDevice(self, dev, false)) {
+                if (self->currentType == kTypeGen1) {
+                    IntelVersion ver {};
+                    verified = ops->readVersion(&ver) &&
+                               !memcmp(&ver, &self->gen1Baseline, sizeof(ver));
+                } else {
+                    verified = ops->isOperational();
+                }
+            }
+            OSSafeReleaseNULL(ops);
+            dev->close(self);
+        }
+        if (verified) break;
+        if (attempt < 2) IOSleep(100U << attempt);
+    }
+    IOLockLock(self->stateLock);
+    current = !self->terminating && self->generation == job->generation && self->fullWake;
+    if (current && verified) {
+        self->needsVerify = false;
+        dev->setProperty("FirmwareLoaded", true);
+    }
+    IOLockUnlock(self->stateLock);
+    // A busy host interface cannot be borrowed. A new USB attachment runs the
+    // normal loader, including firmware download if power was lost.
+    if (current && !verified && !dev->isInactive()) {
+        auto ret = dev->reset();
+        if (ret) XYLog("Wake re-enumeration failed: %d\n", ret);
+    }
+    IOLockLock(self->stateLock);
+    self->pending = false;
+    clock_interval_to_deadline(1000, kMillisecondScale, &self->retryAfter);
+    if (self->generation != job->generation)
+        self->scheduleVerification(dev);
+    IOLockUnlock(self->stateLock);
+    dev->release();
+    self->release();
+    IOFree(job, sizeof(*job));
+}
+
+void IntelBluetoothFirmware::retryVerification()
+{
+    IOLockLock(stateLock);
+    if (mach_absolute_time() >= retryAfter)
+        scheduleVerification(OSDynamicCast(IOUSBHostDevice, getProvider()));
+    IOLockUnlock(stateLock);
+}
+
+void IntelBluetoothFirmware::updateCapabilities(uint32_t caps)
+{
+    IOLockLock(stateLock);
+    auto dev = OSDynamicCast(IOUSBHostDevice, getProvider());
+    bool full = (caps & kIOPMSystemCapabilityGraphics) && (caps & kIOPMSystemCapabilityCPU);
+    if (fullWake != full) ++generation;
+    fullWake = full;
+    if (dev && !terminating && !(caps & kIOPMSystemCapabilityCPU) && !needsVerify) {
+        ++generation;
+        needsVerify = true;
+        dev->setProperty("FirmwareLoaded", false);
+        invalidateIntelEvents(dev, false);
+    }
+    scheduleVerification(dev);
+    IOLockUnlock(stateLock);
+}
+
+IOReturn IntelBluetoothFirmware::setPowerState(unsigned long ordinal, IOService *what)
+{
+    if (what != this || ordinal > kMyOnPowerState) return IOPMAckImplied;
+    IOLockLock(stateLock);
+    auto dev = OSDynamicCast(IOUSBHostDevice, getProvider());
+    if (dev && ordinal != lastPowerState && !terminating) {
+        bool asleep = ordinal == kMyOffPowerState;
+        if (asleep && lastPowerState == kMyOnPowerState) {
+            ++generation;
+            needsVerify = true;
+            dev->setProperty("FirmwareLoaded", false);
+            invalidateIntelEvents(dev, false);
+        }
+        lastPowerState = ordinal;
+        dev->setProperty("IntelBTTransportAsleep", asleep);
+        scheduleVerification(dev);
+    }
+    IOLockUnlock(stateLock);
     return IOPMAckImplied;
+}
+
+bool IntelBluetoothFirmware::willTerminate(IOService *provider, IOOptionBits options)
+{
+    IOLockLock(stateLock);
+    terminating = true;
+    invalidateIntelEvents(OSDynamicCast(IOUSBHostDevice, provider), true);
+    ++generation;
+    provider->setProperty("FirmwareLoaded", false);
+    IOLockUnlock(stateLock);
+    return super::willTerminate(provider, options);
 }
 
 void IntelBluetoothFirmware::stop(IOService *provider)
 {
     XYLog("Driver Stop()\n");
+    invalidateIntelEvents(OSDynamicCast(IOUSBHostDevice, provider), true);
     if (m_pmStarted) {
         PMstop();
         m_pmStarted = false;

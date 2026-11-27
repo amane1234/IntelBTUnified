@@ -19,12 +19,6 @@
 
 #include "Hci.h"
 
-typedef struct {
-    bool done;
-    IOReturn status;
-    uint32_t dataLen;
-} InterruptResp;
-
 class USBDeviceController : public OSObject {
     OSDeclareDefaultStructors(USBDeviceController)
     
@@ -61,7 +55,7 @@ private:
     IOUSBHostPipe* m_pBulkWritePipe;
     IOUSBHostPipe* m_pBulkReadPipe;
     
-    IOLock *_hciLock;
+
     IOBufferMemoryDescriptor* mReadBuffer;
 };
 

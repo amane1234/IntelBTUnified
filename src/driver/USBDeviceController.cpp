@@ -22,10 +22,6 @@ init(IOService *client, IOUSBHostDevice *dev)
     if (!super::init()) {
         return false;
     }
-    _hciLock = IOLockAlloc();
-    if (!_hciLock) {
-        return false;
-    }
     mReadBuffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task
                                                               , kIODirectionIn, kReadBufferSize);
     if (!mReadBuffer) {
@@ -53,6 +49,7 @@ findInterface()
         IOUSBHostInterface* interfaceCandidate = OSDynamicCast(IOUSBHostInterface, candidate);
         if(interfaceCandidate != NULL) {
             XYLog("Found interface!!!\n");
+            interfaceCandidate->retain();
             m_pInterface = interfaceCandidate;
             break;
         }
@@ -88,16 +85,12 @@ free()
         mReadBuffer->complete(kIODirectionIn);
         OSSafeReleaseNULL(mReadBuffer);
     }
-    if (_hciLock) {
-        IOLockFree(_hciLock);
-        _hciLock = NULL;
-    }
     if (m_pInterface) {
         if (m_pClient && m_pInterface->isOpen(m_pClient)) {
             m_pInterface->close(m_pClient);
             m_pClient = NULL;
         }
-        m_pInterface = NULL;
+        OSSafeReleaseNULL(m_pInterface);
     }
     m_pDevice = NULL;
     super::free();
@@ -193,7 +186,7 @@ bulkPipeRead(void *buf, uint32_t buf_size, uint32_t *size, uint32_t timeout)
     }
     if (ret == kIOReturnSuccess) {
         if (buf && actualLength > buf_size) {
-            XYLog("%s buf size too small. buflen: %d act: %d\n", __FUNCTION__, buf_size, actualLength);
+            return kIOReturnOverrun;
         }
         if (buf) {
             memcpy(buf, mReadBuffer->getBytesNoCopy(), min(actualLength, buf_size));
@@ -207,88 +200,88 @@ bulkPipeRead(void *buf, uint32_t buf_size, uint32_t *size, uint32_t timeout)
     return ret;
 }
 
-void USBDeviceController::
-interruptHandler(void *owner, void *parameter, IOReturn status, uint32_t bytesTransferred)
+// The waiter and the USB completion own separate references. A timeout can
+// return before the cancellation callback without exposing stack memory.
+struct InterruptRead {
+    int refs;
+    IOLock *lock;
+    IOBufferMemoryDescriptor *buffer;
+    IOUSBHostCompletion completion;
+    bool done;
+    IOReturn status;
+    uint32_t transferred;
+};
+
+static void releaseRead(InterruptRead *read)
 {
-    USBDeviceController *controller = OSDynamicCast(USBDeviceController, (OSObject *)owner);
-    if (!controller || !parameter) {
-        return;
+    if (__atomic_sub_fetch(&read->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        OSSafeReleaseNULL(read->buffer);
+        if (read->lock)
+            IOLockFree(read->lock);
+        IOFree(read, sizeof(*read));
     }
-    switch (status) {
-        case kIOReturnSuccess:
-            break;
-        case kIOReturnNotResponding:
-            controller->m_pInterruptReadPipe->clearStall(false);
-        default:
-            XYLog("%s status: %s (%d) len: %d\n", __FUNCTION__, controller->stringFromReturn(status), status, bytesTransferred);
-            break;
-    }
-    
-    InterruptResp *resp = (InterruptResp *)parameter;
-    IOLockLock(controller->_hciLock);
-    resp->status = status;
-    resp->dataLen = bytesTransferred;
-    resp->done = true;
-    IOLockWakeup(controller->_hciLock, resp, true);
-    IOLockUnlock(controller->_hciLock);
+}
+
+void USBDeviceController::
+interruptHandler(void *owner, void *, IOReturn status, uint32_t bytesTransferred)
+{
+    auto read = static_cast<InterruptRead *>(owner);
+    IOLockLock(read->lock);
+    read->status = status;
+    read->transferred = bytesTransferred;
+    read->done = true;
+    IOLockWakeup(read->lock, read, true);
+    IOLockUnlock(read->lock);
+    releaseRead(read);
 }
 
 IOReturn USBDeviceController::
-interruptPipeRead(void *buf, uint32_t buf_size, uint32_t *size, uint32_t timeout)
+interruptPipeRead(void *buf, uint32_t capacity, uint32_t *size, uint32_t timeout)
 {
-    AbsoluteTime deadline;
-    IOUSBHostCompletion comple;
-    InterruptResp interrupResp;
-    
-    clock_interval_to_deadline(timeout, kMillisecondScale, reinterpret_cast<uint64_t*> (&deadline));
-    memset(&interrupResp, 0, sizeof(interrupResp));
-    comple.action = interruptHandler;
-    comple.owner = this;
-    comple.parameter = &interrupResp;
-    
-    IOReturn ret = m_pInterruptReadPipe->io(mReadBuffer, (uint32_t)mReadBuffer->getLength(), &comple, 0);
-    if (ret == kIOUSBPipeStalled) {
-        m_pInterruptReadPipe->clearStall(true);
-        ret = m_pInterruptReadPipe->io(mReadBuffer, (uint32_t)mReadBuffer->getLength(), &comple, 0);
+    if (size)
+        *size = 0;
+    auto read = static_cast<InterruptRead *>(IOMallocZero(sizeof(InterruptRead)));
+    if (!read)
+        return kIOReturnNoMemory;
+    read->refs = 1;
+    read->lock = IOLockAlloc();
+    read->buffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionIn, kReadBufferSize);
+    if (!read->lock || !read->buffer) {
+        releaseRead(read);
+        return kIOReturnNoMemory;
     }
-    
-    if (ret == kIOReturnSuccess) {
-        IOLockLock(_hciLock);
-        while (!interrupResp.done) {
-            int result = IOLockSleepDeadline(_hciLock, &interrupResp, deadline, THREAD_UNINT);
-            if (!interrupResp.done && result != THREAD_AWAKENED) {
-                IOLockUnlock(_hciLock);
-                m_pInterruptReadPipe->abort(IOUSBHostIOSource::kAbortSynchronous);
-                // Even a detached pipe may have a completion already in flight.
-                IOLockLock(_hciLock);
-                while (!interrupResp.done)
-                    IOLockSleep(_hciLock, &interrupResp, THREAD_UNINT);
-                IOLockUnlock(_hciLock);
-                return kIOReturnTimeout;
-            }
-        }
-        if (interrupResp.status != kIOReturnSuccess) {
-            IOLockUnlock(_hciLock);
-            return interrupResp.status;
-        }
-        if (interrupResp.dataLen <= 0) {
-            IOLockUnlock(_hciLock);
-            XYLog("%s invalid response size: %d\n", __FUNCTION__, interrupResp.dataLen);
-            return kIOReturnError;
-        }
-        if (buf && interrupResp.dataLen > buf_size) {
-            XYLog("%s buf size too small. buflen: %d act: %d\n", __FUNCTION__, buf_size, interrupResp.dataLen);
-        }
-        if (buf) {
-            memcpy(buf, mReadBuffer->getBytesNoCopy(), min(interrupResp.dataLen, buf_size));
-        }
-        if (size) {
-            *size = min(interrupResp.dataLen, buf_size);
-        }
-        IOLockUnlock(_hciLock);
+    read->completion.owner = read;
+    read->completion.action = interruptHandler;
+    read->refs = 2;
+    uint64_t deadline;
+    clock_interval_to_deadline(timeout, kMillisecondScale, &deadline);
+    auto ret = m_pInterruptReadPipe->io(read->buffer, kReadBufferSize, &read->completion, 0);
+    if (ret == kIOUSBPipeStalled && m_pInterruptReadPipe->clearStall(true) == kIOReturnSuccess)
+        ret = m_pInterruptReadPipe->io(read->buffer, kReadBufferSize, &read->completion, 0);
+    if (ret != kIOReturnSuccess) {
+        releaseRead(read); // USB did not accept the transfer.
     } else {
-        XYLog("%s failed: %s %d\n", __FUNCTION__, stringFromReturn(ret), ret);
+        IOLockLock(read->lock);
+        while (!read->done) {
+            if (IOLockSleepDeadline(read->lock, read, deadline, THREAD_UNINT) != THREAD_AWAKENED)
+                break;
+        }
+        bool expired = !read->done;
+        ret = expired ? kIOReturnTimeout : read->status;
+        if (!ret && (!read->transferred || read->transferred > kReadBufferSize ||
+                     (buf && read->transferred > capacity)))
+            ret = kIOReturnBadMedia;
+        if (!ret) {
+            if (buf)
+                memcpy(buf, read->buffer->getBytesNoCopy(), read->transferred);
+            if (size)
+                *size = read->transferred;
+        }
+        IOLockUnlock(read->lock);
+        if (expired)
+            m_pInterruptReadPipe->abort(IOUSBHostIOSource::kAbortAsynchronous);
     }
+    releaseRead(read);
     return ret;
 }
 
@@ -331,6 +324,8 @@ bulkWrite(const void *data, uint32_t length, uint32_t timeout)
         return ret;
     }
     ret = m_pBulkWritePipe->io(buffer, (uint32_t)buffer->getLength(), actLen, timeout);
+    if (!ret && actLen != length)
+        ret = kIOReturnUnderrun;
     if (ret != kIOReturnSuccess)
         XYLog("Failed to write to bulk pipe (error %d)\n", ret);
     IOReturn completeRet = buffer->complete(kIODirectionOut);

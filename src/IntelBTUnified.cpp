@@ -20,12 +20,15 @@
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/usb/IOUSBHostDevice.h>
+#include <IOKit/usb/IOUSBHostInterface.h>
 #include <sys/random.h>
 #include <sys/ubc.h>
 #include <kern/thread_call.h>
 #include <libkern/OSAtomic.h>
 
 #include "Devices.h"
+#include "driver/AdvertisingReports.hpp"
+#include "driver/IntelBluetoothFirmware.hpp"
 
 #define MODULE_IBTP  "ibtp"
 #define MODULE_BTLFX "btlfx"
@@ -33,16 +36,9 @@
 #pragma mark - Intel HCI: direccion aleatoria (antes IntelBTPatcher)
 
 #define INTEL_VENDOR_ID             0x8087
-#define HCI_OP_RESET                0x0c03
 #define HCI_OP_LE_SET_SCAN_PARAM    0x200B
 #define HCI_OP_LE_SET_RANDOM_ADDR   0x2005
 #define HCI_CMD_HDR_SIZE            3
-
-typedef struct __attribute__((packed)) {
-    uint16_t opcode;
-    uint8_t  len;
-    uint8_t  data[];
-} HciCommandHdr;
 
 static mach_vm_address_t oldHostDeviceRequest {};
 
@@ -80,6 +76,186 @@ static bool isIntelBluetooth(IOUSBHostDevice *dev) {
     return false;
 }
 
+// Track the interrupt endpoint that belongs to each supported USB device.
+struct EventPipe {
+    EventPipe *next;
+    IOUSBHostDevice *dev;
+    IOUSBHostPipe *pipe;
+    uint64_t epoch;
+    uint64_t addressRetry;
+    bool filterRequested;
+    bool filterActive;
+};
+static IOLock *eventLock;
+static EventPipe *eventPipes;
+static uint64_t nextEpoch;
+static mach_vm_address_t originalCopyPipe, originalRead;
+static bool observeEvents;
+
+void invalidateIntelEvents(IOUSBHostDevice *dev, bool detach)
+{
+    if (!eventLock) return;
+    IOLockLock(eventLock);
+    for (auto link = &eventPipes; *link; link = &(*link)->next) {
+        auto entry = *link;
+        if (entry->dev != dev) continue;
+        entry->epoch = ++nextEpoch;
+        entry->addressRetry = 0;
+        entry->filterRequested = entry->filterActive = false;
+        dev->removeProperty(addressKey);
+        if (detach) {
+            *link = entry->next;
+            IOLockUnlock(eventLock);
+            entry->pipe->release();
+            entry->dev->release();
+            IOFree(entry, sizeof(*entry));
+            return;
+        }
+        break;
+    }
+    IOLockUnlock(eventLock);
+}
+
+static IOUSBHostPipe *watchPipe(IOUSBHostInterface *iface, uint8_t addr)
+{
+    auto pipe = FunctionCast(watchPipe, originalCopyPipe)(iface, addr);
+    auto dev = iface->getDevice();
+    if (!pipe || !(addr & 0x80) || !isIntelBluetooth(dev) || dev->isInactive())
+        return pipe;
+    auto ep = pipe->getEndpointDescriptor();
+    if (!ep || StandardUSB::getEndpointType(ep) != kUSBInterrupt) return pipe;
+    IOLockLock(eventLock);
+    if (!dev->isInactive()) {
+        EventPipe *entry = eventPipes;
+        while (entry && entry->dev != dev) entry = entry->next;
+        if (!entry) {
+            entry = static_cast<EventPipe *>(IOMallocZero(sizeof(EventPipe)));
+            if (entry) {
+                dev->retain();
+                entry->dev = dev;
+                entry->next = eventPipes;
+                eventPipes = entry;
+            }
+        }
+        if (entry && entry->pipe != pipe) {
+            pipe->retain();
+            OSSafeReleaseNULL(entry->pipe);
+            entry->pipe = pipe;
+            entry->epoch = ++nextEpoch;
+            entry->addressRetry = 0;
+            entry->filterRequested = entry->filterActive = false;
+            dev->removeProperty(addressKey);
+        }
+    }
+    IOLockUnlock(eventLock);
+    return pipe;
+}
+
+struct ObservedRead {
+    IOUSBHostCompletion original;
+    IOMemoryDescriptor *buffer;
+    uint64_t epoch;
+};
+
+static void didRead(void *owner, void *, IOReturn status, uint32_t n)
+{
+    auto read = static_cast<ObservedRead *>(owner);
+    uint8_t event[6];
+    if (status == kIOReturnSuccess && n == sizeof(event) &&
+        read->buffer->readBytes(0, event, sizeof(event)) == sizeof(event) &&
+        event[0] == 0x0e && event[1] == 4) {
+        unsigned op = event[3] | (event[4] << 8);
+        if (op == HCI_OP_LE_SET_RANDOM_ADDR || op == HCI_OP_RESET || op == 0x200c) {
+            IOLockLock(eventLock);
+            for (auto e = eventPipes; e; e = e->next) {
+                if (e->epoch != read->epoch || e->dev->isInactive()) continue;
+                if (op == 0x200c) {
+                    e->filterActive = !event[5] && e->filterRequested;
+                    break;
+                }
+                e->addressRetry = 0;
+                if (op == HCI_OP_LE_SET_RANDOM_ADDR)
+                    e->dev->setProperty(addressKey, event[5] == 0);
+                else if (!event[5]) {
+                    e->filterRequested = e->filterActive = false;
+                    e->dev->removeProperty(addressKey);
+                }
+                break;
+            }
+            IOLockUnlock(eventLock);
+        }
+    }
+    if (!status && n >= 24 && n <= 257) {
+        uint8_t packet[257];
+        bool active = false;
+        IOLockLock(eventLock);
+        for (auto e = eventPipes; e; e = e->next)
+            if (e->epoch == read->epoch) {
+                active = e->filterActive;
+                break;
+            }
+        IOLockUnlock(eventLock);
+        if (active && read->buffer->readBytes(0, packet, n) == n) {
+            unsigned compact = compactAdvertisingReports(packet, n);
+            if (compact < n) {
+                if (read->buffer->writeBytes(0, packet, compact) == compact)
+                    n = compact;
+                else {
+                    status = kIOReturnUnderrun;
+                    n = 0;
+                }
+            }
+        }
+    }
+    auto original = read->original;
+    read->buffer->release();
+    IOFree(read, sizeof(*read));
+    original.action(original.owner, original.parameter, status, n);
+}
+
+static IOReturn watchRead(IOUSBHostPipe *pipe, IOMemoryDescriptor *buffer, uint32_t bytes,
+                          IOUSBHostCompletion *completion, uint32_t timeout)
+{
+    uint64_t epoch = 0;
+    if (buffer && completion && completion->action) {
+        IOLockLock(eventLock);
+        for (auto e = eventPipes; e; e = e->next)
+            if (e->pipe == pipe) {
+                epoch = e->epoch;
+                break;
+            }
+        IOLockUnlock(eventLock);
+    }
+    auto read = epoch ? static_cast<ObservedRead *>(IOMalloc(sizeof(ObservedRead))) : nullptr;
+    if (!read)
+        return FunctionCast(watchRead, originalRead)(pipe, buffer, bytes, completion, timeout);
+    buffer->retain();
+    *read = {*completion, buffer, epoch};
+    IOUSBHostCompletion wrapper {read, didRead, nullptr};
+    auto ret = FunctionCast(watchRead, originalRead)(pipe, buffer, bytes, &wrapper, timeout);
+    if (ret != kIOReturnSuccess) {
+        buffer->release();
+        IOFree(read, sizeof(*read));
+    }
+    return ret;
+}
+
+static bool reserveAddressWrite(IOUSBHostDevice *dev)
+{
+    bool reserved = false;
+    IOLockLock(eventLock);
+    for (auto e = eventPipes; e; e = e->next) {
+        if (e->dev != dev) continue;
+        if (mach_absolute_time() >= e->addressRetry) {
+            clock_interval_to_deadline(1000, kMillisecondScale, &e->addressRetry);
+            reserved = true;
+        }
+        break;
+    }
+    IOLockUnlock(eventLock);
+    return reserved;
+}
+
 static IOReturn newHostDeviceRequest(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data, IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion, unsigned int timeout);
 
 static IOReturn sendRandomAddress(void *that, IOService *provider, StandardUSB::DeviceRequest req, unsigned int timeout) {
@@ -113,9 +289,22 @@ static IOReturn newHostDeviceRequest(void *that, IOService *provider, StandardUS
         if (provider && provider->metaCast("IntelBluetoothFirmware"))
             return FunctionCast(newHostDeviceRequest, oldHostDeviceRequest)(that, provider, request, data, descriptor, length, completion, timeout);
 
-        if (dev->getProperty("FirmwareLoaded") != kOSBooleanTrue ||
-            dev->getProperty("IntelBTTransportAsleep") == kOSBooleanTrue)
+        if (dev->isInactive()) return kIOReturnNoDevice;
+        if (dev->getProperty("IntelBTTransportAsleep") == kOSBooleanTrue)
             return kIOReturnNotReady;
+        if (dev->getProperty("FirmwareLoaded") != kOSBooleanTrue) {
+            auto children = dev->getChildIterator(gIOServicePlane);
+            if (children) {
+                while (auto child = children->getNextObject()) {
+                    if (auto loader = OSDynamicCast(IntelBluetoothFirmware, child)) {
+                        loader->retryVerification();
+                        break;
+                    }
+                }
+                children->release();
+            }
+            return kIOReturnNotReady;
+        }
 
         uint8_t buf[HCI_CMD_HDR_SIZE + 255];
         size_t n = request.wLength;
@@ -139,8 +328,18 @@ static IOReturn newHostDeviceRequest(void *that, IOService *provider, StandardUS
         if (n != HCI_CMD_HDR_SIZE + static_cast<size_t>(cmd->len))
             return kIOReturnBadArgument;
         // BCM Download Minidriver is not an Intel firmware initialization command.
-        if (cmd->opcode == 0xfc2e && cmd->len == 0)
+        if ((cmd->opcode == 0xfc2e || cmd->opcode == 0xfc79) && cmd->len == 0)
             return kIOReturnUnsupported;
+        if (observeEvents && cmd->opcode == 0x200c && cmd->len == 2) {
+            IOLockLock(eventLock);
+            for (auto e = eventPipes; e; e = e->next)
+                if (e->dev == dev) {
+                    e->filterActive = false;
+                    e->filterRequested = cmd->data[0] == 1 && cmd->data[1] == 1;
+                    break;
+                }
+            IOLockUnlock(eventLock);
+        }
         bool needsAddress = false;
         if (cmd->opcode == HCI_OP_LE_SET_SCAN_PARAM && cmd->len == 7)
             needsAddress = (cmd->data[5] & 1) != 0;
@@ -154,15 +353,14 @@ static IOReturn newHostDeviceRequest(void *that, IOService *provider, StandardUS
             IOReturn ret = kIOReturnSuccess;
             if (cmd->opcode == HCI_OP_RESET)
                 dev->removeProperty(addressKey);
-            else if (needsAddress && dev->getProperty(addressKey) != kOSBooleanTrue) {
-                ret = sendRandomAddress(that, provider, request, timeout);
-                if (ret == kIOReturnSuccess)
-                    dev->setProperty(addressKey, true);
+            else if (observeEvents && needsAddress && dev->getProperty(addressKey) != kOSBooleanTrue) {
+                if (reserveAddressWrite(dev))
+                    ret = sendRandomAddress(that, provider, request, timeout);
+
             }
             if (ret == kIOReturnSuccess)
                 ret = FunctionCast(newHostDeviceRequest, oldHostDeviceRequest)(that, provider, request, data, descriptor, length, completion, timeout);
-            if (hostAddress && ret == kIOReturnSuccess)
-                dev->setProperty(addressKey, true);
+
             IOLockUnlock(scanLock);
             return ret;
         }
@@ -187,6 +385,14 @@ static void processUSBHost(KernelPatcher &patcher, size_t index, mach_vm_address
     scanLock = IOLockAlloc();
     if (!scanLock)
         return;
+    eventLock = IOLockAlloc();
+    if (!eventLock) return;
+    KernelPatcher::RouteRequest observers[] {
+        {"__ZN18IOUSBHostInterface8copyPipeEh", watchPipe, originalCopyPipe},
+        {"__ZN13IOUSBHostPipe2ioEP18IOMemoryDescriptorjP19IOUSBHostCompletionj", watchRead, originalRead}
+    };
+    observeEvents = patcher.routeMultiple(index, observers, 2, address, size);
+    patcher.clearError();
     makeRandomAddressCommand();
     KernelPatcher::RouteRequest request {
         "__ZN15IOUSBHostDevice13deviceRequestEP9IOServiceRN11StandardUSB13DeviceRequestEPvP18IOMemoryDescriptorRjP19IOUSBHostCompletionj",

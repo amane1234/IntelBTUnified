@@ -18,7 +18,7 @@
 OSDefineMetaClassAndAbstractStructors(BtIntel, OSObject)
 
 bool BtIntel::
-initWithDevice(IOService *client, IOUSBHostDevice *dev)
+initWithDevice(IOService *client, IOUSBHostDevice *dev, bool configure)
 {
     XYLog("%s\n", __PRETTY_FUNCTION__);
     if (!super::init()) {
@@ -29,7 +29,7 @@ initWithDevice(IOService *client, IOUSBHostDevice *dev)
     if (!m_pUSBDeviceController || !m_pUSBDeviceController->init(client, dev)) {
         return false;
     }
-    if (!m_pUSBDeviceController || !m_pUSBDeviceController->initConfiguration()) {
+    if (configure && !m_pUSBDeviceController->initConfiguration()) {
         return false;
     }
     if (!m_pUSBDeviceController->findInterface()) {
@@ -114,10 +114,21 @@ intelBulkHCISync(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, uint32_
         XYLog("%s bulkWrite failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
         return false;
     }
-    if ((ret = m_pUSBDeviceController->bulkPipeRead(event, eventBufSize, size, timeout)) != kIOReturnSuccess) {
-        XYLog("%s bulkPipeRead failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
+    uint8_t response[257];
+    uint32_t n = 0;
+    if (size)
+        *size = 0;
+    ret = m_pUSBDeviceController->bulkPipeRead(response, sizeof(response), &n, timeout);
+    if (ret || n < 6 || n != 2U + response[1] || response[0] != HCI_EV_CMD_COMPLETE ||
+        (response[3] | (response[4] << 8)) != OSSwapLittleToHostInt16(cmd->opcode) || response[5])
         return false;
+    if (event) {
+        if (n > eventBufSize)
+            return false;
+        memcpy(event, response, n);
     }
+    if (size)
+        *size = n;
     return true;
 }
 
