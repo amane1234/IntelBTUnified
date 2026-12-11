@@ -157,12 +157,33 @@ struct ObservedRead {
     uint64_t epoch;
 };
 
+// IOUSBHostFamily can unwire the buffer's DMA mapping before it calls the completion; readBytes/writeBytes
+// on an unwired descriptor that has an IODMACommand panics ("IOGMD: not wired for the IODMACommand").
+// Wire it again around every access; prepare/complete are reference counted, so this is safe if it is still wired.
+static bool copyFromBuffer(IOMemoryDescriptor *buffer, void *dst, size_t size)
+{
+    if (buffer->prepare(kIODirectionIn) != kIOReturnSuccess)
+        return false;
+    bool ok = buffer->readBytes(0, dst, size) == size;
+    buffer->complete(kIODirectionIn);
+    return ok;
+}
+
+static bool copyToBuffer(IOMemoryDescriptor *buffer, const void *src, size_t size)
+{
+    if (buffer->prepare(kIODirectionOut) != kIOReturnSuccess)
+        return false;
+    bool ok = buffer->writeBytes(0, src, size) == size;
+    buffer->complete(kIODirectionOut);
+    return ok;
+}
+
 static void didRead(void *owner, void *, IOReturn status, uint32_t n)
 {
     auto read = static_cast<ObservedRead *>(owner);
     uint8_t event[6];
     if (status == kIOReturnSuccess && n == sizeof(event) &&
-        read->buffer->readBytes(0, event, sizeof(event)) == sizeof(event) &&
+        copyFromBuffer(read->buffer, event, sizeof(event)) &&
         event[0] == 0x0e && event[1] == 4) {
         unsigned op = event[3] | (event[4] << 8);
         if (op == HCI_OP_LE_SET_RANDOM_ADDR || op == HCI_OP_RESET || op == 0x200c) {
@@ -195,10 +216,10 @@ static void didRead(void *owner, void *, IOReturn status, uint32_t n)
                 break;
             }
         IOLockUnlock(eventLock);
-        if (active && read->buffer->readBytes(0, packet, n) == n) {
+        if (active && copyFromBuffer(read->buffer, packet, n)) {
             unsigned compact = compactAdvertisingReports(packet, n);
             if (compact < n) {
-                if (read->buffer->writeBytes(0, packet, compact) == compact)
+                if (copyToBuffer(read->buffer, packet, compact))
                     n = compact;
                 else {
                     status = kIOReturnUnderrun;
