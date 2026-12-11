@@ -8,9 +8,20 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # The kext is kernel code and was only verified with the Xcode 16.2 toolchain (clang/ld of Dec 2024).
+    # macos-latest ships Xcode 26 whose compiler and linker produce a different binary that panics at boot,
+    # so the image and Xcode are pinned: bump them only after testing the resulting kext on hardware.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+
+      - name: Select Xcode 16.2
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer
+          xcodebuild -version
+          xcrun clang --version | head -1
+          xcrun ld -v 2>&1 | head -1
+          xcrun --sdk macosx --show-sdk-path
 
       - name: Fetch MacKernelSDK and Lilu
         run: make deps
