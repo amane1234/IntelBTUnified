@@ -19,18 +19,20 @@ make DEBUG=1                       # enables DBGLOG
 
 - Always `make clean` when changing `FW`: `build/FwBinary.cpp` does not depend on that variable.
 - Output is `build/IntelBTUnified.kext`; `make dist` zips the AX210-only and full variants into `dist/`. `build/`, `deps/` and `dist/` are git-ignored. The kext is unsigned.
-- There are no tests or linters. Verification so far is static: compile, then diff `nm -u` against the kernel (`nm -gj /System/Library/Kernels/kernel`) and Lilu's exports to confirm every undefined symbol resolves.
+- `make RUST=0` builds without Rust (the C++ parsers under `#else` in `src/driver`); the default needs cargo with the `x86_64-apple-darwin` target.
+- `make -C tests` runs the only tests: the Rust parsers (`IntelBTCoreRust`) against the C++ they replaced, on the host under ASan/UBSan (needs clang++ and cargo). Kernel code is otherwise verified statically: compile, then diff `nm -u` against the kernel (`nm -gj /System/Library/Kernels/kernel`) and Lilu's exports to confirm every undefined symbol resolves.
 - The build does not use Xcode, so `Info.plist` and the `kmod_info` stub are generated (`scripts/gen_plist.py`, `scripts/kmod_info.c.in`). The kernel entry points `_start`/`_stop` come from MacKernelSDK's `libkmodc++`/`libkmod`; do not define your own (the upstream `zutil.c` did, which breaks static constructors/OSMetaClass registration).
 
 ## Architecture
 
-One bundle, three cooperating pieces:
+One bundle, four cooperating pieces:
 
 1. **Lilu plugin** — `src/IntelBTUnified.cpp`, single `PluginConfiguration` (Monterey..Tahoe). Merges two upstream plugins:
    - an HCI hook on `IOUSBHostDevice::deviceRequest` (after `IOUSBHostFamily` loads) that resends a random BLE address before `LE_SET_SCAN_PARAM` on Intel controllers listed in `devices.txt`;
    - `cs_validate_page` patching of `/usr/sbin/BlueTool` and `/usr/sbin/bluetoothd` in memory (byte patterns tied to macOS builds). Each patch logs once when first applied.
 2. **IOKit firmware driver** — `src/driver/` (`IntelBluetoothFirmware` class, `BtIntel*`, `IntelBluetoothOpsGen1/2/3`, `USBDeviceController`). Matches the USB device, picks the generation from `devices.txt`, downloads the `.sfi`/`.ddc` firmware over bulk pipes. Only Gen3 (AX210/AX211/…) has been exercised on this machine.
-3. **Generated pieces** (all under `build/`, driven by `devices.txt`, the single source of truth for supported USB product IDs): `Devices.h` (driver and plugin tables), `Info.plist` personalities, and `FwBinary.cpp` (zlib-compressed firmware from `fw/`, with the uncompressed size stored).
+3. **Rust parsers** — `IntelBTCoreRust/` (`no_std`, C ABI in `src/driver/ibt_core.h`, built by the Makefile into `build/obj/ibt_core.o`): the TLV version information (`parseVersionTLV()`), and the `.sfi`/`.ddc` pieces (`firmwareVersion()`, the Gen3 header checks of `downloadFirmwareData()`, `downloadFirmwarePayload()`, `loadDDCConfig()`). The original C++ stays under `#else` for `RUST=0`; `tests/gen_reference.py` extracts it for the comparison, so keep those `#if defined(IBT_RUST)` blocks intact.
+4. **Generated pieces** (all under `build/`, driven by `devices.txt`, the single source of truth for supported USB product IDs): `Devices.h` (driver and plugin tables), `Info.plist` personalities, and `FwBinary.cpp` (zlib-compressed firmware from `fw/`, with the uncompressed size stored).
 
 Boot-args: `-ibtoff` / `-ibtdbg` / `-ibtbeta` plus the legacy `-ibtcompat*` and `-btlfx*` spellings; feature flags `-btlfxboardid`, `-btlfxallowanyaddr`, `-btlfxnvramcheck`, `-btlfxa2dpcheck` (opt-in Fast-Connect A2DP gate patch of `bluetoothd` for Apple headphones; ported from upstream BlueToolFixup 9fa6e54d85, untested here); `-ibtnoevict` disables the pagein eviction and `-ibtnorevalidate` the revalidation protection (both diagnosis only); `-ibtupatchoff` / `-ibtubluetooloff` skip registering the IntelBTPatcher (`deviceRequest`) / BlueToolFixup (`processPatcher`) hooks, so the kext can sit next to ForbiddenItlwm's `BTLEAdvFixup`, which hooks the same `deviceRequest` (two Lilu routes of one function panic). The `-ibtu…` prefix is how they were contributed (PR #2); keep it, boot-args are a published interface.
 

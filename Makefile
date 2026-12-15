@@ -3,12 +3,14 @@
 #   make           compila build/IntelBTUnified.kext (todos los firmwares)
 #   make FW="ibt-0041-*"  incluye solo los firmwares que coincidan (p.ej. AX201: ~1 MB en vez de ~11 MB)
 #   make DEBUG=1   build de depuracion (DBGLOG activo)
+#   make RUST=0    sin Rust: usa el C++ original en lugar de IntelBTCoreRust (ver src/driver/ibt_core.h)
 #   make dist      genera dist/IntelBTUnified-<version>-{AX210,full}.zip (para subir a GitHub Releases)
 
 NAME       := IntelBTUnified
 VERSION    := 1.3.1
 BUNDLE_ID  := local.$(NAME)
 FW         ?= *
+RUST       ?= 1
 
 MKSDK_REF  := 3f750085caa17ec3a7880f11c11bf4f48cd6a164
 LILU_REF   := 0515f40b7f2a096adc85e832a4c6104fbd07f936
@@ -34,6 +36,9 @@ COMMON := -target x86_64-apple-macos$(MINOS) -arch x86_64 -mkernel -fno-builtin 
           -Wall -Wno-unused-function -Wno-deprecated-declarations $(OPT) \
           -I$(MKSDK)/Headers -I$(LILU) -I$(LILU)/Lilu -I$(BUILD) -Isrc/driver \
           -isysroot $(shell xcrun --sdk macosx --show-sdk-path)
+ifeq ($(RUST),0)
+COMMON   += -DIBT_RUST_NO
+endif
 CFLAGS   := $(COMMON) -std=gnu11
 CXXFLAGS := $(COMMON) -std=gnu++17 -fno-rtti -fno-exceptions -fno-sized-deallocation -nostdinc++
 
@@ -42,6 +47,9 @@ DRV_SRC  := $(wildcard src/driver/*.cpp)
 OBJS     := $(BUILD)/obj/IntelBTUnified.o $(BUILD)/obj/plugin_start.o $(BUILD)/obj/FwBinary.o \
             $(BUILD)/obj/kmod_info.o \
             $(patsubst src/driver/%.cpp,$(BUILD)/obj/%.o,$(DRV_SRC))
+ifneq ($(RUST),0)
+OBJS     += $(BUILD)/obj/ibt_core.o
+endif
 
 .PHONY: all deps clean dist
 all: $(KEXT)
@@ -82,6 +90,13 @@ $(BUILD)/obj/FwBinary.o: $(BUILD)/FwBinary.cpp
 $(BUILD)/obj/%.o: src/driver/%.cpp $(BUILD)/Devices.h $(wildcard src/driver/*.h src/driver/*.hpp)
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
+# El parser de datos del controlador y de los firmwares, en Rust (IntelBTCoreRust). Necesita cargo (rustup) y el
+# target x86_64-apple-darwin, que se instala con rustup si falta.
+$(BUILD)/obj/ibt_core.o: $(wildcard IntelBTCoreRust/src/*.rs) IntelBTCoreRust/Cargo.toml IntelBTCoreRust/build-object.sh
+	@mkdir -p $(@D)
+	@command -v cargo >/dev/null || { echo "error: cargo no encontrado: instala Rust (https://rustup.rs) o usa make RUST=0"; exit 1; }
+	@! command -v rustup >/dev/null || rustup target list --installed | grep -qx x86_64-apple-darwin || rustup target add x86_64-apple-darwin
+	cd IntelBTCoreRust && OUT=$(abspath $@) TARGET=x86_64-apple-darwin ./build-object.sh
 $(BUILD)/obj/kmod_info.o: $(BUILD)/kmod_info.c
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -c $< -o $@

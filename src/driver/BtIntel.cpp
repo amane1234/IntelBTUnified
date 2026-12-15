@@ -13,6 +13,7 @@
 
 #include "BtIntel.h"
 #include "Log.h"
+#include "ibt_core.h"
 
 #define super OSObject
 OSDefineMetaClassAndAbstractStructors(BtIntel, OSObject)
@@ -236,6 +237,34 @@ loadDDCConfig(const char *ddcFileName)
     
     XYLog("Load DDC config: %s %d\n", ddcFileName, fwData->getLength());
     
+#if defined(IBT_RUST)
+    (void)fw_ptr;
+    /* DDC file contains one or more DDC structure which has
+     * Length (1 byte), DDC ID (2 bytes), and DDC value (Length - 2).
+     */
+    {
+        const uint8_t *ddc = (const uint8_t *)fwData->getBytesNoCopy();
+        size_t ddcLen = fwData->getLength(), pos = 0, entry = 0;
+        while (true) {
+            if (!ibt_fw_next_ddc(ddc, ddcLen, pos, &entry)) {
+                XYLog("Malformed DDC file at offset %zu\n", pos);
+                OSSafeReleaseNULL(fwData);
+                return false;
+            }
+            if (!entry)
+                break;
+            cmd->opcode = OSSwapHostToLittleInt16(0xfc8b);
+            cmd->len = (uint8_t)entry;
+            memcpy(cmd->data, ddc + pos, entry);
+            if (!intelSendHCISync(cmd, NULL, 0, NULL, HCI_INIT_TIMEOUT)) {
+                XYLog("Failed to send Intel_Write_DDC\n");
+                OSSafeReleaseNULL(fwData);
+                return false;
+            }
+            pos += entry;
+        }
+    }
+#else
     fw_ptr = (uint8_t *)fwData->getBytesNoCopy();
     
     /* DDC file contains one or more DDC structure which has
@@ -254,6 +283,7 @@ loadDDCConfig(const char *ddcFileName)
 
         fw_ptr += cmd_plen;
     }
+#endif
     OSSafeReleaseNULL(fwData);
     
     XYLog("Load DDC config done\n");

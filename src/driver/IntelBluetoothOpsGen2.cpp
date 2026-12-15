@@ -8,6 +8,7 @@
 
 #include "IntelBluetoothOpsGen2.hpp"
 #include "Log.h"
+#include "ibt_core.h"
 
 OSDefineMetaClassAndStructors(IntelBluetoothOpsGen2, BtIntel)
 
@@ -369,6 +370,26 @@ rsaHeaderSecureSend(OSData *fwData)
 bool IntelBluetoothOpsGen2::
 downloadFirmwarePayload(OSData *fwData, size_t offset)
 {
+#if defined(IBT_RUST)
+    XYLog("send firmware payload\n");
+    const uint8_t *fw = (const uint8_t *)fwData->getBytesNoCopy();
+    size_t len = fwData->getLength(), frag = 0;
+    /* The parameter length of the secure send command requires a 4 byte alignment: the firmware file contains
+     * Intel_NOP commands to align the fragments, and each aligned set of commands is sent as one Data fragment. */
+    while (offset < len) {
+        if (!ibt_fw_next_fragment(fw, len, offset, &frag) || !frag) {
+            XYLog("Malformed firmware payload at offset %zu\n", offset);
+            return false;
+        }
+        if (!securedSend(0x01, (uint32_t)frag, fw + offset)) {
+            XYLog("Failed to send firmware data\n");
+            return false;
+        }
+        offset += frag;
+    }
+    XYLog("send firmware payload done\n");
+    return true;
+#else
     XYLog("send firmware payload\n");
     uint32_t frag_len;
     bool ret = true;
@@ -403,11 +424,23 @@ downloadFirmwarePayload(OSData *fwData, size_t offset)
 done:
     XYLog("send firmware payload done\n");
     return ret;
+#endif
 }
 
 bool IntelBluetoothOpsGen2::
 firmwareVersion(uint8_t num, uint8_t ww, uint8_t yy, OSData *fwData, uint32_t *bootAddr)
 {
+#if defined(IBT_RUST)
+    /* Each SKU has a different reset parameter to use in the HCI_Intel_Reset command and it is embedded in the
+     * firmware data. So, instead of using static value per SKU, check the firmware data and save it for later use. */
+    ibt_boot_params params;
+    if (!ibt_fw_boot_params((const uint8_t *)fwData->getBytesNoCopy(), fwData->getLength(), &params))
+        return false;
+    *bootAddr = params.boot_addr;
+    XYLog("Boot Address: 0x%x\n", *bootAddr);
+    XYLog("Firmware Version: %u-%u.%u\n", params.build_num, params.build_ww, params.build_yy);
+    return num == params.build_num && ww == params.build_ww && yy == params.build_yy;
+#else
     const uint8_t *fw_ptr = (const uint8_t *)fwData->getBytesNoCopy();
     
     while (fw_ptr - (uint8_t *)fwData->getBytesNoCopy() < fwData->getLength()) {
@@ -440,6 +473,7 @@ firmwareVersion(uint8_t num, uint8_t ww, uint8_t yy, OSData *fwData, uint32_t *b
     }
 
     return false;
+#endif
 }
 
 bool IntelBluetoothOpsGen2::

@@ -185,7 +185,8 @@ They are updated when they change, so they may not appear until the first event.
 
 ## Building
 
-You only need the **Command Line Tools** (no Xcode), `git`, `python3` and `make`.
+You only need the **Command Line Tools** (no Xcode), `git`, `python3`, `make` and [Rust](https://rustup.rs) (the
+`x86_64-apple-darwin` target is added with `rustup` when missing).
 
 ```sh
 make deps                          # clone MacKernelSDK and Lilu (commits pinned in the Makefile) into deps/
@@ -193,6 +194,8 @@ make FW="ibt-0041-*"               # AX210/AX211 firmware only → build/IntelBT
 make clean; make                   # every firmware
 make DEBUG=1                       # with DBGLOG
 make dist                          # builds dist/IntelBTUnified-<version>-{AX210,full}.zip
+make RUST=0                        # without Rust: the original C++ parsers instead of IntelBTCoreRust
+make -C tests                      # host tests: the Rust parsers against the C++ (needs clang++)
 ```
 
 Run `make clean` when you change `FW`. To pick another firmware, `FW` takes space-separated glob patterns
@@ -223,6 +226,12 @@ Run `make clean` when you change `FW`. To pick another firmware, `FW` takes spac
   the wrong `stop(this)` call); a leaked reference on `fw_name`; chip generation now taken from `devices.txt`; the uncompressed firmware size is
   stored when packaging instead of assuming 4×; its own `_start`/`_stop` removed, which overrode the ones from `libkmod`.
 - **Packaging:** a single bundle and a generated `Info.plist`; reproducible builds without Xcode.
+- **Parsing in Rust (`IntelBTCoreRust`, `src/driver/ibt_core.h`):** the TLV version information the controller sends and the pieces
+  of the `.sfi`/`.ddc` files (boot parameters, header checks, Data fragments, DDC entries) are parsed by a `no_std` Rust object with
+  every offset checked. The C++ read past its buffers on malformed data: a TLV running past the 256-byte event, and an OTP BD address
+  TLV copied with its own length (up to 255 bytes) into a 6-byte field on the stack; a `.ddc` entry of 253 or more bytes overflowed the
+  256-byte command buffer, and one of 255 made the loop never advance. Well-formed data gives the same commands as before
+  (`make -C tests` compares them). `make RUST=0` builds the C++.
 
 ## Layout
 
@@ -232,6 +241,8 @@ src/IntelBTUnified.cpp  Lilu plugin: HCI patch + bluetoothd/BlueTool patches
 src/driver/             IOKit driver and Intel protocol (Gen1/2/3), derived from IntelBluetoothFirmware
 fw/                     .sfi/.ddc firmware (Linux linux-firmware, license in licenses/)
 scripts/                generators for Devices.h, Info.plist, FwBinary.cpp and kmod_info
+IntelBTCoreRust/        Rust parsers of controller data and firmware files (linked into the kext)
+tests/                  host tests of IntelBTCoreRust against the C++ it replaced
 Makefile                build with clang + MacKernelSDK + Lilu headers
 ```
 

@@ -9,6 +9,7 @@
 #include "IntelBluetoothOpsGen3.hpp"
 #include "Log.h"
 #include "linux.h"
+#include "ibt_core.h"
 
 OSDefineMetaClassAndStructors(IntelBluetoothOpsGen3, IntelBluetoothOpsGen2)
 
@@ -377,6 +378,44 @@ downloadFirmwareData(IntelVersionTLV *ver, OSData *fwData, uint32_t *bootParams,
      * CSS Header byte positions 0x08 to 0x0B represent the CSS Header
      * version: RSA(0x00010000) , ECDSA (0x00020000)
      */
+#if defined(IBT_RUST)
+    (void)cssHeaderVer;
+    XYLog("%s hwVariant: %d sbeType: %d\n", __FUNCTION__, hwVariant, sbeType);
+    switch (ibt_fw_plan((const uint8_t *)fwData->getBytesNoCopy(), fwData->getLength(), hwVariant, sbeType)) {
+        case IBT_FW_PLAN_RSA:
+            if (!rsaHeaderSecureSend(fwData)) {
+                XYLog("Send RSA header failed\n");
+                return kIOReturnError;
+            }
+            if (!downloadFirmwarePayload(fwData, RSA_HEADER_LEN))
+                return kIOReturnError;
+            break;
+        case IBT_FW_PLAN_RSA_SKIP_ECDSA:
+            if (!rsaHeaderSecureSend(fwData)) {
+                XYLog("Send RSA header failed\n");
+                return kIOReturnError;
+            }
+            if (!downloadFirmwarePayload(fwData, RSA_HEADER_LEN + ECDSA_HEADER_LEN))
+                return kIOReturnError;
+            break;
+        case IBT_FW_PLAN_ECDSA:
+            if (!ecdsaHeaderSecureSend(fwData)) {
+                XYLog("Send ECDSA header failed\n");
+                return kIOReturnError;
+            }
+            if (!downloadFirmwarePayload(fwData, RSA_HEADER_LEN + ECDSA_HEADER_LEN))
+                return kIOReturnError;
+            break;
+        case IBT_FW_PLAN_NOTHING:
+            break;
+        case IBT_FW_PLAN_TOO_SHORT:
+            XYLog("Firmware file too short for its headers (%zu)\n", (size_t)fwData->getLength());
+            return kIOReturnError;
+        default:
+            XYLog("Invalid CSS header or SBE type for hardware variant (%d, %d)\n", hwVariant, sbeType);
+            return kIOReturnError;
+    }
+#else
     cssHeaderVer = get_unaligned_le32((uint8_t *)fwData->getBytesNoCopy() + CSS_HEADER_OFFSET);
     
     if (cssHeaderVer != 0x00010000) {
@@ -435,6 +474,8 @@ downloadFirmwareData(IntelVersionTLV *ver, OSData *fwData, uint32_t *bootParams,
         }
     }
     
+#endif
+
     return kIOReturnSuccess;
 }
 
@@ -477,6 +518,13 @@ ecdsaHeaderSecureSend(OSData *fwData)
 bool IntelBluetoothOpsGen3::
 parseVersionTLV(IntelVersionTLV *version, const uint8_t *versionDataPtr, int len)
 {
+#if defined(IBT_RUST)
+    static_assert(sizeof(IntelVersionTLV) == 45, "IntelVersionTLV layout (tlv.rs)");
+    /* The status byte, then TLVs; only the fields of TLVs that lie inside the data are taken. A TLV running past
+     * the end ends the parsing, which goes on with what was read, as before. */
+    if (!ibt_parse_version_tlv(version, versionDataPtr, len > 0 ? (size_t)len : 0))
+        XYLog("Truncated TLV version information\n");
+#else
     IntelTLV *tlv;
 
     /* Consume Command Complete Status field */
@@ -567,6 +615,7 @@ parseVersionTLV(IntelVersionTLV *version, const uint8_t *versionDataPtr, int len
         versionDataPtr += (sizeof(IntelTLV) + tlv->len);
     }
     
+#endif
     return true;
 }
 
