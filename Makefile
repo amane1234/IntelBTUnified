@@ -1,9 +1,9 @@
 # Compila IntelBTUnified.kext solo con las Command Line Tools (sin Xcode).
 #   make deps      clona MacKernelSDK y Lilu (versiones fijadas)
 #   make           compila build/IntelBTUnified.kext (todos los firmwares)
-#   make FW="ibt-0041-*"  incluye solo los firmwares que coincidan (p.ej. AX201: ~1 MB en vez de ~11 MB)
+#   make FW="ibt-XXXX-*"  incluye solo los firmwares que coincidan con los patrones
 #   make DEBUG=1   build de depuracion (DBGLOG activo)
-#   make dist      genera dist/IntelBTUnified-<version>-{AX210,full}.zip (para subir a GitHub Releases)
+#   make dist      genera dist/IntelBTUnified-<version>.zip con todos los firmwares (para GitHub Releases)
 
 NAME       := IntelBTUnified
 VERSION    := 1.3.1
@@ -98,13 +98,11 @@ $(KEXT): $(BUILD)/$(NAME) $(BUILD)/Info.plist
 	cp $(BUILD)/Info.plist $@/Contents/Info.plist
 	@echo "OK: $@"
 
-# Dos paquetes: solo AX210/AX211 (firmware ibt-0041-*, ~0.6 MB) y todos los firmwares (~11 MB).
+# Un paquete con todos los firmwares (~11 MB).
 dist:
 	rm -rf dist && mkdir -p dist
-	$(MAKE) clean && $(MAKE) FW="ibt-0041-*"
-	cd $(BUILD) && zip -qry ../dist/$(NAME)-$(VERSION)-AX210.zip $(NAME).kext
 	$(MAKE) clean && $(MAKE)
-	cd $(BUILD) && zip -qry ../dist/$(NAME)-$(VERSION)-full.zip $(NAME).kext
+	cd $(BUILD) && zip -qry ../dist/$(NAME)-$(VERSION).zip $(NAME).kext
 	$(MAKE) clean
 	@ls -la dist
 
