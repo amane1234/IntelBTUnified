@@ -124,7 +124,7 @@ pub fn next_fragment(fw: &[u8], pos: usize) -> Option<usize> {
         if pos + len > fw.len() {
             return None;
         }
-        if len.is_multiple_of(4) {
+        if len % 4 == 0 {
             return Some(len);
         }
     }

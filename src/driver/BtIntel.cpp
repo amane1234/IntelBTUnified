@@ -27,6 +27,9 @@ initWithDevice(IOService *client, IOUSBHostDevice *dev)
     }
     
     m_pUSBDeviceController = new USBDeviceController();
+    if (!m_pUSBDeviceController) {
+        return false;
+    }
     if (!m_pUSBDeviceController->init(client, dev)) {
         return false;
     }
@@ -74,7 +77,10 @@ intelSendHCISyncEvent(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, ui
         XYLog("%s sendHCIRequest failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
         return false;
     }
-    do {
+    if (!event || eventBufSize == 0)
+        return false;
+    /* Every read has its own timeout, but a controller that keeps sending other events would never end the loop. */
+    for (int attempt = 0; attempt < 32; attempt++) {
         ret = m_pUSBDeviceController->interruptPipeRead(event, eventBufSize, size, timeout);
         if (ret != kIOReturnSuccess) {
             XYLog("%s interruptPipeRead failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
@@ -83,7 +89,7 @@ intelSendHCISyncEvent(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, ui
         if (*(uint8_t *)event == syncEvent) {
             return true;
         }
-    } while (true);
+    }
     return false;
 }
 

@@ -154,8 +154,13 @@ IOService * IntelBluetoothFirmware::probe(IOService *provider, SInt32 *score)
         XYLog("is not usb device\n");
         return NULL;
     }
-    UInt16 vendorID = USBToHost16(dev->getDeviceDescriptor()->idVendor);
-    UInt16 productID = USBToHost16(dev->getDeviceDescriptor()->idProduct);
+    const StandardUSB::DeviceDescriptor *desc = dev->getDeviceDescriptor();
+    if (!desc) {
+        XYLog("no device descriptor\n");
+        return NULL;
+    }
+    UInt16 vendorID = USBToHost16(desc->idVendor);
+    UInt16 productID = USBToHost16(desc->idProduct);
     XYLog("name=%s, class=%s, vendorID=0x%04X, productID=0x%04X\n", dev->getName(), provider->metaClass->getClassName(), vendorID, productID);
     // La generacion sale de devices.txt (la misma tabla que genera las personalidades
     // del Info.plist). Un ID desconocido ya no cae en Gen2 en silencio: se rechaza.

@@ -300,9 +300,10 @@ downloadFirmware(IntelVersionTLV *ver, uint32_t *bootParams)
         }
         
         /* When FW download fails, send Intel Reset to retry
-         * FW download.
+         * FW download. The setup has failed: ret was left true here.
          */
         resetToBootloader();
+        ret = false;
         goto done;
     }
     
@@ -636,6 +637,8 @@ readVersionTLV(IntelVersionTLV *version)
     cmd->data[0] = 0xFF;
     
     memset(respBuf, 0, sizeof(respBuf));
+    /* parseVersionTLV() only sets the fields of the TLVs it finds */
+    memset(version, 0, sizeof(*version));
     if (!intelSendHCISync(cmd, resp, sizeof(respBuf), &actLen, HCI_CMD_TIMEOUT)) {
         XYLog("Reading Intel version information failed\n");
         return false;

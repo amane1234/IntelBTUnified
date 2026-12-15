@@ -218,9 +218,10 @@ download:
         }
         
         /* When FW download fails, send Intel Reset to retry
-         * FW download.
+         * FW download. The setup has failed: ret was left true here.
          */
         resetToBootloader();
+        ret = false;
         goto done;
     }
     

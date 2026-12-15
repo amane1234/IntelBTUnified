@@ -62,6 +62,12 @@ private:
     
     IOLock *_hciLock;
     IOBufferMemoryDescriptor* mReadBuffer;
+    
+    /* The pending interruptPipeRead(): its completion writes here (never into the caller's stack) under _hciLock.
+     * mIntSeq numbers the requests, so the late completion of one that timed out is ignored. */
+    InterruptResp mIntResp;
+    bool mIntDone;
+    uint32_t mIntSeq;
 };
 
 #endif /* USBDeviceController_hpp */

@@ -34,6 +34,9 @@ init(IOService *client, IOUSBHostDevice *dev)
     }
     
     mReadBuffer->prepare(kIODirectionIn);
+    mIntDone = false;
+    mIntSeq = 0;
+    memset(&mIntResp, 0, sizeof(mIntResp));
     m_pDevice = dev;
     m_pClient = client;
     return true;
@@ -109,7 +112,7 @@ initConfiguration()
     XYLog("%s\n", __PRETTY_FUNCTION__);
     uint8_t configIndex = 0;
     uint8_t configNum = m_pDevice->getDeviceDescriptor()->bNumConfigurations;
-    if (configNum < configIndex + configNum) {
+    if (configNum == 0) {
         XYLog("config num error (num: %d)\n", configNum);
         return false;
     }
@@ -146,7 +149,8 @@ findPipes()
     while ((endpointDescriptor = StandardUSB::getNextEndpointDescriptor(configDescriptor, interfaceDescriptor, endpointDescriptor))) {
         epDirection = StandardUSB::getEndpointDirection(endpointDescriptor);
         epType = StandardUSB::getEndpointType(endpointDescriptor);
-        if (epDirection == kUSBIn && epType == kUSBInterrupt) {
+        // only the first endpoint of each kind: a second one would leak the pipe taken for the first
+        if (epDirection == kUSBIn && epType == kUSBInterrupt && m_pInterruptReadPipe == NULL) {
             XYLog("Found Interrupt endpoint!\n");
             m_pInterruptReadPipe = m_pInterface->copyPipe(StandardUSB::getEndpointAddress(endpointDescriptor));
             if (m_pInterruptReadPipe == NULL) {
@@ -156,7 +160,7 @@ findPipes()
             m_pInterruptReadPipe->retain();
             m_pInterruptReadPipe->release();
         } else {
-            if (epDirection == kUSBOut && epType == kUSBBulk) {
+            if (epDirection == kUSBOut && epType == kUSBBulk && m_pBulkWritePipe == NULL) {
                 XYLog("Found Bulk out endpoint!\n");
                 m_pBulkWritePipe = m_pInterface->copyPipe(StandardUSB::getEndpointAddress(endpointDescriptor));
                 if (m_pBulkWritePipe == NULL) {
@@ -166,7 +170,7 @@ findPipes()
                 m_pBulkWritePipe->retain();
                 m_pBulkWritePipe->release();
             } else {
-                if (epDirection == kUSBIn && epType == kUSBBulk) {
+                if (epDirection == kUSBIn && epType == kUSBBulk && m_pBulkReadPipe == NULL) {
                     XYLog("Found Bulk in endpoint!\n");
                     m_pBulkReadPipe = m_pInterface->copyPipe(StandardUSB::getEndpointAddress(endpointDescriptor));
                     if (m_pBulkReadPipe == NULL) {
@@ -211,7 +215,7 @@ void USBDeviceController::
 interruptHandler(void *owner, void *parameter, IOReturn status, uint32_t bytesTransferred)
 {
     USBDeviceController *controller = OSDynamicCast(USBDeviceController, (OSObject *)owner);
-    if (!controller || !parameter) {
+    if (!controller) {
         return;
     }
     switch (status) {
@@ -224,10 +228,16 @@ interruptHandler(void *owner, void *parameter, IOReturn status, uint32_t bytesTr
             break;
     }
     
-    InterruptResp *resp = (InterruptResp *)parameter;
-    resp->status = status;
-    resp->dataLen = bytesTransferred;
-    IOLockWakeup(controller->_hciLock, controller, true);
+    /* The waiter may not be asleep yet (the transfer can end before it takes the lock), and it may have given up
+     * already: the result is stored under the lock and the waiter checks it before it sleeps. */
+    IOLockLock(controller->_hciLock);
+    if ((uint32_t)(uintptr_t)parameter == controller->mIntSeq && !controller->mIntDone) {
+        controller->mIntResp.status = status;
+        controller->mIntResp.dataLen = bytesTransferred;
+        controller->mIntDone = true;
+        IOLockWakeup(controller->_hciLock, controller, true);
+    }
+    IOLockUnlock(controller->_hciLock);
 }
 
 IOReturn USBDeviceController::
@@ -235,13 +245,18 @@ interruptPipeRead(void *buf, uint32_t buf_size, uint32_t *size, uint32_t timeout
 {
     AbsoluteTime deadline;
     IOUSBHostCompletion comple;
-    InterruptResp interrupResp;
     
     clock_interval_to_deadline(timeout, kMillisecondScale, reinterpret_cast<uint64_t*> (&deadline));
-    memset(&interrupResp, 0, sizeof(interrupResp));
+    
+    IOLockLock(_hciLock);
+    uint32_t seq = ++mIntSeq;
+    mIntDone = false;
+    memset(&mIntResp, 0, sizeof(mIntResp));
+    IOLockUnlock(_hciLock);
+    
     comple.action = interruptHandler;
     comple.owner = this;
-    comple.parameter = &interrupResp;
+    comple.parameter = (void *)(uintptr_t)seq;
     
     IOReturn ret = m_pInterruptReadPipe->io(mReadBuffer, (uint32_t)mReadBuffer->getLength(), &comple, 0);
     if (ret == kIOUSBPipeStalled) {
@@ -251,25 +266,33 @@ interruptPipeRead(void *buf, uint32_t buf_size, uint32_t *size, uint32_t timeout
     
     if (ret == kIOReturnSuccess) {
         IOLockLock(_hciLock);
-        if (IOLockSleepDeadline(_hciLock, this, deadline, THREAD_INTERRUPTIBLE) != THREAD_AWAKENED) {
+        // The completion can run before this point: look at mIntDone before sleeping, and again after every wakeup.
+        while (!mIntDone) {
+            if (IOLockSleepDeadline(_hciLock, this, deadline, THREAD_INTERRUPTIBLE) != THREAD_AWAKENED)
+                break;
+        }
+        if (!mIntDone) {
+            // A completion that comes after this (the abort may be asynchronous) is not for the next request.
+            mIntSeq++;
             IOLockUnlock(_hciLock);
             m_pInterruptReadPipe->abort();
             XYLog("%s Timeout\n", __FUNCTION__);
             return kIOReturnTimeout;
         }
-        if (interrupResp.dataLen <= 0) {
+        InterruptResp resp = mIntResp;
+        if (resp.dataLen <= 0) {
             IOLockUnlock(_hciLock);
-            XYLog("%s invalid response size: %d\n", __FUNCTION__, interrupResp.dataLen);
+            XYLog("%s invalid response size: %d\n", __FUNCTION__, resp.dataLen);
             return kIOReturnError;
         }
-        if (buf && interrupResp.dataLen > buf_size) {
-            XYLog("%s buf size too small. buflen: %d act: %d\n", __FUNCTION__, buf_size, interrupResp.dataLen);
+        if (buf && resp.dataLen > buf_size) {
+            XYLog("%s buf size too small. buflen: %d act: %d\n", __FUNCTION__, buf_size, resp.dataLen);
         }
         if (buf) {
-            memcpy(buf, mReadBuffer->getBytesNoCopy(), min(interrupResp.dataLen, buf_size));
+            memcpy(buf, mReadBuffer->getBytesNoCopy(), min(resp.dataLen, buf_size));
         }
         if (size) {
-            *size = min(interrupResp.dataLen, buf_size);
+            *size = min(resp.dataLen, buf_size);
         }
         IOLockUnlock(_hciLock);
     } else {
