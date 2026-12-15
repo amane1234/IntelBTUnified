@@ -10,31 +10,12 @@
 #define linux_h
 
 #include <IOKit/IOTypes.h>
-#include <libkern/OSAtomic.h>
 
-typedef UInt8  u8;
-typedef UInt16 u16;
+typedef UInt16 __u16;
 typedef UInt32 u32;
-typedef UInt64 u64;
-
-typedef u8 __u8;
-typedef u16 __u16;
-typedef u32 __u32;
-typedef u64 __u64;
-
+typedef UInt32 __u32;
 typedef __u16 __le16;
 typedef __u32 __le32;
-typedef __u64 __le64;
-
-typedef SInt8  s8;
-typedef SInt16 s16;
-typedef SInt32 s32;
-typedef SInt64 s64;
-
-typedef s8  __s8;
-typedef s16 __s16;
-typedef s32 __s32;
-typedef s64 __s64;
 
 #define __force
 

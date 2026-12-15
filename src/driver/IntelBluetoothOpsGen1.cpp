@@ -171,12 +171,6 @@ complete:
 }
 
 bool IntelBluetoothOpsGen1::
-shutdown()
-{
-    return true;
-}
-
-bool IntelBluetoothOpsGen1::
 getFirmwareName(char *fwname, size_t len)
 {
     strncpy(fwname, this->loadedFirmwareName, len - 1);

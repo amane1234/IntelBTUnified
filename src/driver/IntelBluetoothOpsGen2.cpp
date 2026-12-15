@@ -478,12 +478,6 @@ firmwareVersion(uint8_t num, uint8_t ww, uint8_t yy, OSData *fwData, uint32_t *b
 }
 
 bool IntelBluetoothOpsGen2::
-shutdown()
-{
-    return true;
-}
-
-bool IntelBluetoothOpsGen2::
 getFirmwareName(char *fwname, size_t len)
 {
     strncpy(fwname, this->loadedFirmwareName, len - 1);

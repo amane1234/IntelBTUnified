@@ -757,12 +757,6 @@ getFirmware(IntelVersionTLV *tlv, char *name, size_t len, const char *suffix)
 }
 
 bool IntelBluetoothOpsGen3::
-shutdown()
-{
-    return true;
-}
-
-bool IntelBluetoothOpsGen3::
 getFirmwareName(char *fwname, size_t len)
 {
     strncpy(fwname, this->loadedFirmwareName, len - 1);

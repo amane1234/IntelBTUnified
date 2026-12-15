@@ -18,8 +18,6 @@ public:
     
     virtual bool setup() override;
     
-    virtual bool shutdown() override;
-    
     virtual bool getFirmwareName(char *fwname, size_t len) override;
     
 private:

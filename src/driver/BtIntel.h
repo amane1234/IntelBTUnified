@@ -34,12 +34,6 @@ typedef struct __attribute__((packed)) {
 } IntelVersion;
 
 typedef struct __attribute__((packed)) {
-    uint8_t     result;
-    uint16_t   opcode;
-    uint8_t     status;
-} IntelSecureSendResult;
-
-typedef struct __attribute__((packed)) {
     uint8_t     reset_type;
     uint8_t     patch_enable;
     uint8_t     ddc_reload;
@@ -81,15 +75,6 @@ typedef struct __attribute__((packed)) {
 } IntelVersionTLV;
 
 typedef struct __attribute__((packed)) {
-    uint8_t     zero;
-    uint8_t     num_cmds;
-    uint8_t     source;
-    uint8_t     reset_type;
-    uint8_t     reset_reason;
-    uint8_t     ddc_status;
-} IntelBootUp;
-
-typedef struct __attribute__((packed)) {
     uint8_t     status;
     uint8_t     otp_format;
     uint8_t     otp_content;
@@ -109,23 +94,11 @@ typedef struct __attribute__((packed)) {
     uint8_t     unlocked_state;
 } IntelBootParams;
 
-typedef struct __attribute__((packed)) {
-    uint8_t    page1[16];
-} IntelDebugFeatures;
-
 typedef struct __attribute__((packed))
 {
     uint16_t    opcode;    /* OCF & OGF */
     uint8_t     len;
 } FWCommandHdr;
-
-#define HCI_OP_INTEL_VERSION 0xfc05
-#define HCI_OP_INTEL_RESET 0xfc52
-#define HCI_OP_INTEL_RESET_BOOT 0xfc01
-
-#define HCI_OP_INTEL_ENTER_MFG 0xfc11
-#define HCI_OP_READ_INTEL_BOOT_PARAMS 0xfc0d
-#define HCI_OP_INTEL_EVENT_MASK 0xfc52
 
 #define INTEL_HW_PLATFORM(cnvx_bt)    ((uint8_t)(((cnvx_bt) & 0x0000ff00) >> 8))
 #define INTEL_HW_VARIANT(cnvx_bt)    ((uint8_t)(((cnvx_bt) & 0x003f0000) >> 16))
@@ -133,7 +106,6 @@ typedef struct __attribute__((packed))
 #define INTEL_CNVX_TOP_STEP(cnvx_top)    (((cnvx_top) & 0x0f000000) >> 24)
 #define INTEL_CNVX_TOP_PACK_SWAB(t, s)    OSSwapInt16(((uint16_t)(((t) << 4) | (s))))
 
-#define BDADDR_INTEL        (&(bdaddr_t){{0x00, 0x8b, 0x9e, 0x19, 0x03, 0x00}})
 #define RSA_HEADER_LEN        644
 #define CSS_HEADER_OFFSET    8
 #define ECDSA_OFFSET        644
@@ -150,8 +122,6 @@ public:
     virtual void free() override;
     
     virtual bool setup() = 0;
-    
-    virtual bool shutdown() = 0;
     
     virtual bool getFirmwareName(char *fwname, size_t len) = 0;
     
@@ -176,10 +146,6 @@ public:
     bool intelVersionInfo(IntelVersion *ver);
     
     bool intelBoot(uint32_t bootAddr);
-    
-    bool readDebugFeatures(IntelDebugFeatures *features);
-    
-    bool setDebugFeatures(IntelDebugFeatures *features);
     
     bool loadDDCConfig(const char *ddcFileName);
     
