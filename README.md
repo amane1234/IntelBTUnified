@@ -3,8 +3,6 @@
 **A single kext for Intel Bluetooth on Hackintosh.** It replaces `IntelBluetoothFirmware` + `IntelBTPatcher` + `BlueToolFixup`
 (a Lilu plugin plus the firmware-loading driver in the same bundle). macOS 12 (Monterey) or later only, Intel/x86_64, OpenCore.
 
-**English** · [Español](README.es.md)
-
 ## Status
 
 | | |
@@ -40,8 +38,7 @@ On an AX210 it shows `v12619` with 1.3.0's firmware and `v13719` with the previo
 
 ## Installation (OpenCore)
 
-1. Download the zip from [Releases](../../releases) (or build it, see below): `…-AX210.zip` contains only the AX210/AX211 firmware
-   (≈0.6 MB); `…-full.zip` contains every firmware (≈11 MB).
+1. Download the zip from [Releases](../../releases) (or build it, see below); it contains every firmware (≈11 MB).
 2. Copy `IntelBTUnified.kext` to `EFI/OC/Kexts/`.
 3. In `config.plist` → `Kernel → Add`: **remove `IntelBluetoothFirmware`, `IntelBTPatcher` and `BlueToolFixup`** and add this one **after Lilu**.
    Loading them together would apply the patches twice.
@@ -190,16 +187,15 @@ You only need the **Command Line Tools** (no Xcode), `git`, `python3`, `make` an
 
 ```sh
 make deps                          # clone MacKernelSDK and Lilu (commits pinned in the Makefile) into deps/
-make FW="ibt-0041-*"               # AX210/AX211 firmware only → build/IntelBTUnified.kext
-make clean; make                   # every firmware
+make                               # every firmware → build/IntelBTUnified.kext
 make DEBUG=1                       # with DBGLOG
-make dist                          # builds dist/IntelBTUnified-<version>-{AX210,full}.zip
+make dist                          # builds dist/IntelBTUnified-<version>.zip
 make RUST=0                        # without Rust: the original C++ parsers instead of IntelBTCoreRust
 make -C tests                      # host tests: the Rust parsers against the C++ (needs clang++)
 ```
 
-Run `make clean` when you change `FW`. To pick another firmware, `FW` takes space-separated glob patterns
-(`ls fw/` lists the files; the `ibt-XXXX-YYYY` name comes from the log: `Found device firmware …`).
+To include only some firmwares, `FW` takes space-separated glob patterns (`make FW="ibt-XXXX-YYYY*"`; `ls fw/` lists the files,
+the `ibt-XXXX-YYYY` name comes from the log: `Found device firmware …`). Run `make clean` when you change `FW`.
 
 ## What changed from the originals
 

@@ -12,13 +12,13 @@ Run from the repository root:
 
 ```
 make deps                          # clone MacKernelSDK + Lilu into deps/ at the commits pinned in the Makefile
-make clean; make FW="ibt-0041-*"   # AX210-only firmware (~630 KB kext)
 make clean; make                   # all firmwares (~11 MB)
+make clean; make FW="ibt-XXXX-*"   # only the firmwares matching the glob patterns
 make DEBUG=1                       # enables DBGLOG
 ```
 
 - Always `make clean` when changing `FW`: `build/FwBinary.cpp` does not depend on that variable.
-- Output is `build/IntelBTUnified.kext`; `make dist` zips the AX210-only and full variants into `dist/`. `build/`, `deps/` and `dist/` are git-ignored. The kext is unsigned.
+- Output is `build/IntelBTUnified.kext`; `make dist` zips it into `dist/IntelBTUnified-<version>.zip`. `build/`, `deps/` and `dist/` are git-ignored. The kext is unsigned.
 - `make RUST=0` builds without Rust (the C++ parsers under `#else` in `src/driver`); the default needs cargo with the `x86_64-apple-darwin` target.
 - `make -C tests` runs the only tests: the Rust parsers (`IntelBTCoreRust`) against the C++ they replaced, on the host under ASan/UBSan (needs clang++ and cargo). Kernel code is otherwise verified statically: compile, then diff `nm -u` against the kernel (`nm -gj /System/Library/Kernels/kernel`) and Lilu's exports to confirm every undefined symbol resolves.
 - The build does not use Xcode, so `Info.plist` and the `kmod_info` stub are generated (`scripts/gen_plist.py`, `scripts/kmod_info.c.in`). The kernel entry points `_start`/`_stop` come from MacKernelSDK's `libkmodc++`/`libkmod`; do not define your own (the upstream `zutil.c` did, which breaks static constructors/OSMetaClass registration).
