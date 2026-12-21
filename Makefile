@@ -51,8 +51,18 @@ ifneq ($(RUST),0)
 OBJS     += $(BUILD)/obj/ibt_core.o
 endif
 
-.PHONY: all deps clean dist
+.PHONY: all deps clean dist FORCE
 all: $(KEXT)
+
+# Las opciones de la ultima compilacion: el fichero solo cambia cuando cambian ellas, y entonces se rehace todo lo
+# que depende de ellas (antes se quedaban los objetos o los firmwares de la compilacion anterior).
+CONFIG   := $(BUILD)/config.stamp
+OPTIONS  := VERSION=$(VERSION) FW=$(FW) RUST=$(RUST) DEBUG=$(DEBUG)
+$(CONFIG): FORCE
+	@mkdir -p $(BUILD)
+	@echo '$(OPTIONS)' | cmp -s - $@ 2>/dev/null || echo '$(OPTIONS)' > $@
+$(filter-out $(BUILD)/obj/ibt_core.o,$(OBJS)): $(CONFIG)
+$(BUILD)/$(NAME): $(CONFIG)
 
 deps:
 	mkdir -p deps
@@ -65,7 +75,7 @@ $(BUILD)/Devices.h: devices.txt scripts/gen_devices.py
 	@mkdir -p $(BUILD)
 	python3 -I scripts/gen_devices.py $< $@
 
-$(BUILD)/FwBinary.cpp: $(wildcard fw/*) scripts/gen_fw.py
+$(BUILD)/FwBinary.cpp: $(wildcard fw/*) scripts/gen_fw.py $(CONFIG)
 	@mkdir -p $(BUILD)
 	python3 -I scripts/gen_fw.py fw $@ $(foreach p,$(FW),'$(p)')
 
@@ -116,7 +126,7 @@ $(KEXT): $(BUILD)/$(NAME) $(BUILD)/Info.plist
 # Un paquete con todos los firmwares (~11 MB).
 dist:
 	rm -rf dist && mkdir -p dist
-	$(MAKE) clean && $(MAKE)
+	$(MAKE) clean && $(MAKE) FW='*'
 	cd $(BUILD) && zip -qry ../dist/$(NAME)-$(VERSION).zip $(NAME).kext
 	$(MAKE) clean
 	@ls -la dist

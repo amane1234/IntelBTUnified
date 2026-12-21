@@ -35,6 +35,7 @@ out = [
     "\n".join(l for l in bt_h.splitlines() if l.startswith(("#define RSA_HEADER_LEN", "#define CSS_HEADER_OFFSET",
                                                           "#define ECDSA_OFFSET", "#define ECDSA_HEADER_LEN",
                                                           "#define CMD_BUF_MAX_SIZE"))),
+    "\n".join(l for l in hci_h.splitlines() if l.startswith("#define HCI_COMMAND_HDR_SIZE")),
     between(gen2_hpp, "#define CMD_WRITE_BOOT_PARAMS", "} __attribute__((packed));"),
     between(gen3_hpp, "/* List of tlv type */", "};"),
     between(linux_h, "static inline u32 get_unaligned_le32", "\n}\n"),

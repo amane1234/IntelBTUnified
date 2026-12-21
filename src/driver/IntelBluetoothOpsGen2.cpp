@@ -102,9 +102,6 @@ downloadFirmware(IntelVersion *ver, IntelBootParams *params, uint32_t *bootParam
     OSData *fwData;
     char fwname[64];
     IOReturn ior;
-    uint32_t actSize = 0;
-    uint8_t buf[CMD_BUF_MAX_SIZE];
-    HciResponse *resp = (HciResponse *)buf;
     bool firmwareMode = false;
     bool ret = true;
     
@@ -190,8 +187,6 @@ download:
         return false;
     }
     
-    strncpy(this->loadedFirmwareName, fwname, sizeof(this->loadedFirmwareName));
-    
     fwData = requestFirmwareData(fwname, true);
     if (!fwData) {
         if (firmwareMode) {
@@ -201,6 +196,8 @@ download:
         XYLog("Failed to load Intel firmware file %s\n", fwname);
         return false;
     }
+    
+    strlcpy(this->loadedFirmwareName, fwname, sizeof(this->loadedFirmwareName));
     
     if (fwData->getLength() < 644) {
         XYLog("Invalid size of firmware file (%zu)\n",
@@ -231,26 +228,11 @@ download:
      *
      * When the event processing receives the notification, then the
      * BTUSB_DOWNLOADING flag will be cleared.
-     *
-     * The firmware loading should not take longer than 5 seconds
-     * and thus just timeout if that happens and fail the setup
-     * of this device.
      */
-    memset(buf, 0, sizeof(buf));
-    ior = m_pUSBDeviceController->interruptPipeRead(resp, sizeof(buf), &actSize, 5000);
-    if (ior != kIOReturnSuccess) {
-        XYLog("waiting for firmware download done timeout\n");
+    if (!waitForDownloadDone()) {
         resetToBootloader();
         ret = false;
-        goto done;
     }
-    
-    if (resp->evt.evt == 0xff && resp->numCommands == 0x06) {
-        XYLog("Notify: Firmware download done\n");
-        goto done;
-    }
-    
-    ret = false;
     
 done:
     OSSafeReleaseNULL(fwData);
@@ -260,26 +242,22 @@ done:
 IOReturn IntelBluetoothOpsGen2::
 downloadFirmwareData(IntelVersion *ver, OSData *fwData, uint32_t *bootParams)
 {
-    /* SfP and WsP don't seem to update the firmware version on file
-     * so version checking is currently not possible.
+    /* This also reads the boot address of the file, which every variant needs to boot it: SfP and WsP skipped it
+     * together with the version check and booted from address 0.
      */
-    switch (ver->hw_variant) {
-        case 0x0b:    /* SfP */
-        case 0x0c:    /* WsP */
-            /* Skip version checking */
-            break;
-        default:
-            
-            /* Skip download if firmware has the same version */
-            if (firmwareVersion(ver->fw_build_num,
-                                ver->fw_build_ww, ver->fw_build_yy,
-                                fwData, bootParams)) {
-                XYLog("Firmware already loaded\n");
-                /* Return -EALREADY to indicate that the firmware has
-                 * already been loaded.
-                 */
-                return -EALREADY;
-            }
+    bool sameVersion = firmwareVersion(ver->fw_build_num, ver->fw_build_ww, ver->fw_build_yy,
+                                       fwData, bootParams);
+    
+    /* Skip download if the running firmware has the same version. SfP and WsP don't get here with a running
+     * firmware (they don't seem to update the firmware version on file), and in bootloader mode the version
+     * is the bootloader's: nothing is loaded then, whatever it says.
+     */
+    if (sameVersion && ver->fw_variant == 0x23) {
+        XYLog("Firmware already loaded\n");
+        /* Return -EALREADY to indicate that the firmware has
+         * already been loaded.
+         */
+        return -EALREADY;
     }
     
     /* The firmware variant determines if the device is in bootloader
@@ -399,7 +377,13 @@ downloadFirmwarePayload(OSData *fwData, size_t offset)
     
     while (fw_ptr - (uint8_t *)fwData->getBytesNoCopy() < fwData->getLength()) {
         HciCommandHdr *cmd = (HciCommandHdr *)(fw_ptr + frag_len);
+        size_t left = fwData->getLength() - (fw_ptr - (uint8_t *)fwData->getBytesNoCopy());
         
+        if (left < frag_len + sizeof(*cmd) || left < frag_len + sizeof(*cmd) + cmd->len) {
+            XYLog("Malformed firmware payload\n");
+            ret = false;
+            goto done;
+        }
         frag_len += sizeof(*cmd) + cmd->len;
         
         /* The parameter length of the secure send command requires
@@ -446,6 +430,10 @@ firmwareVersion(uint8_t num, uint8_t ww, uint8_t yy, OSData *fwData, uint32_t *b
     
     while (fw_ptr - (uint8_t *)fwData->getBytesNoCopy() < fwData->getLength()) {
         FWCommandHdr *cmd = (FWCommandHdr *)(fw_ptr);
+        size_t left = fwData->getLength() - (fw_ptr - (uint8_t *)fwData->getBytesNoCopy());
+
+        if (left < sizeof(*cmd))
+            break;
 
         /* Each SKU has a different reset parameter to use in the
          * HCI_Intel_Reset command and it is embedded in the firmware
@@ -454,6 +442,9 @@ firmwareVersion(uint8_t num, uint8_t ww, uint8_t yy, OSData *fwData, uint32_t *b
          */
         if (OSSwapLittleToHostConstInt16(cmd->opcode) == CMD_WRITE_BOOT_PARAMS) {
             struct cmd_write_boot_params *params;
+
+            if (left < sizeof(*cmd) + sizeof(*params))
+                break;
 
             params = (struct cmd_write_boot_params *)(fw_ptr + sizeof(*cmd));
             

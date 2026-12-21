@@ -46,7 +46,9 @@ private:
     
     bool downloadFirmware(IntelVersion *ver, IntelBootParams *params, uint32_t *bootParams);
     
-private:
+protected:
+    /* The file that matches the controller, empty when there is none. Gen3 uses this one too: with a copy of its own,
+     * the name was lost for the controllers it sets up through bootloaderSetup() (9260, AX200, AX201...). */
     char loadedFirmwareName[64];
     
 };

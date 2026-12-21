@@ -105,6 +105,11 @@ readVersion(IntelVersion *version)
     
     memcpy(version, resp->data, actLen - 5);
     
+    if (version->status) {
+        XYLog("Intel version command failed (%02x)\n", version->status);
+        return false;
+    }
+    
     return true;
 }
 

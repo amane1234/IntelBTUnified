@@ -112,9 +112,10 @@ static void sendRandomAddress(void *that, IOService *provider, unsigned int time
 
 static IOReturn newHostDeviceRequest(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data, IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion, unsigned int timeout) {
     // Antes se inspeccionaba cualquier peticion de cualquier dispositivo USB. Ahora solo comandos
-    // HCI (clase, host->dispositivo, bRequest 0) de un controlador Bluetooth Intel conocido.
+    // HCI (clase, host->dispositivo) de un controlador Bluetooth Intel conocido. bRequest es 0, o 0xE0 en
+    // los hosts que siguen la especificacion antigua; el controlador acepta los dos.
     auto dev = OSDynamicCast(IOUSBHostDevice, reinterpret_cast<OSObject *>(that));
-    if (dev && request.wLength >= HCI_CMD_HDR_SIZE && request.bRequest == 0 &&
+    if (dev && request.wLength >= HCI_CMD_HDR_SIZE && (request.bRequest == 0 || request.bRequest == 0xE0) &&
         (request.bmRequestType & kDeviceRequestDirectionMask) == (kRequestDirectionOut << kDeviceRequestDirectionPhase) &&
         (request.bmRequestType & kDeviceRequestTypeMask) == (kRequestTypeClass << kDeviceRequestTypePhase) &&
         isIntelBluetooth(dev)) {
@@ -166,13 +167,12 @@ static void processUSBHost(KernelPatcher &patcher, size_t index, mach_vm_address
         newHostDeviceRequest,
         oldHostDeviceRequest
     };
-    patcher.routeMultiple(index, &request, 1, address, size);
-    if (patcher.getError() == KernelPatcher::Error::NoError) {
+    // routeMultiple registra y borra el error ella misma: getError() siempre daba NoError despues y aqui se
+    // anotaba "routed" aunque hubiera fallado.
+    if (patcher.routeMultiple(index, &request, 1, address, size))
         SYSLOG(MODULE_IBTP, "routed %s", request.symbol);
-    } else {
-        SYSLOG(MODULE_IBTP, "failed to resolve %s, error = %d", request.symbol, patcher.getError());
-        patcher.clearError();
-    }
+    else
+        SYSLOG(MODULE_IBTP, "failed to route %s", request.symbol);
 }
 
 #pragma mark - BlueTool / bluetoothd (antes BlueToolFixup)
@@ -507,6 +507,16 @@ static int patched_vnode_pagein(vnode_t vp, upl_t upl, upl_offset_t upl_offset, 
     return FunctionCast(patched_vnode_pagein, orig_vnode_pagein)(vp, upl, upl_offset, f_offset, size, flags, errorp);
 }
 
+// Escribe una pagina de la cache del archivo igual que KernelPatcher::findAndReplace (sin la proteccion de
+// escritura): el mapeo que recibe cs_validate_page no tiene por que admitir escrituras.
+static bool writePage(void *dst, const uint8_t *src) {
+    if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS)
+        return false;
+    lilu_os_memcpy(dst, src, PAGE_SIZE);
+    MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
+    return true;
+}
+
 // Aplica los parches de BlueTool (blueTool) o bluetoothd; devuelve si alguno coincidio.
 static bool applyPatches(bool blueTool, const void *data, const char *path) {
     bool patched = false;
@@ -574,8 +584,7 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
         for (size_t i = 0; i < count; i++) {
             auto &rec = patchedPages[i];
             if (rec.vp == vp && rec.vid == vid && rec.offset == (off_t)page_offset && memcmp(data, rec.patched, PAGE_SIZE) == 0) {
-                memcpy(const_cast<void *>(data), rec.original, PAGE_SIZE);
-                again = true;
+                again = writePage(const_cast<void *>(data), rec.original);
                 break;
             }
         }

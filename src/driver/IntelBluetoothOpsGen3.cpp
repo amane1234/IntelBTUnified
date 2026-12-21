@@ -121,7 +121,7 @@ setup()
     }
     
     /* For Legacy device, check the HW platform value and size */
-    if (actLen == sizeof(IntelVersion)) {
+    if (actLen == sizeof(IntelVersion) && verPtr->hw_platform == 0x37) {
         XYLog("Read the legacy Intel version information\n");
         
         /* Display version information */
@@ -219,7 +219,9 @@ setup()
         case 0x1b:
         case 0x1c:
             /* Display version information of TLV type */
-            versionInfoTLV(&verTLV);
+            if (!versionInfoTLV(&verTLV)) {
+                return false;
+            }
             
             if (!bootloaderSetupTLV(&verTLV)) {
                 return false;
@@ -240,9 +242,6 @@ downloadFirmware(IntelVersionTLV *ver, uint32_t *bootParams)
     char fwname[64];
     OSData *fwData = NULL;
     IOReturn ior;
-    uint32_t actSize = 0;
-    uint8_t buf[CMD_BUF_MAX_SIZE];
-    HciResponse *resp = (HciResponse *)buf;
     bool firmwareMode = false;
     bool ret = true;
     
@@ -251,8 +250,8 @@ downloadFirmware(IntelVersionTLV *ver, uint32_t *bootParams)
     }
     
     /* The firmware variant determines if the device is in bootloader
-     * mode or is running operational firmware. The value 0x03 identifies
-     * the bootloader and the value 0x23 identifies the operational
+     * mode or is running operational firmware. The value 0x01 identifies
+     * the bootloader and the value 0x03 identifies the operational
      * firmware.
      *
      * When the operational firmware is already present, then only
@@ -269,8 +268,6 @@ downloadFirmware(IntelVersionTLV *ver, uint32_t *bootParams)
     
     getFirmware(ver, fwname, sizeof(fwname), "sfi");
     
-    strncpy(this->loadedFirmwareName, fwname, sizeof(this->loadedFirmwareName));
-    
     fwData = requestFirmwareData(fwname, true);
     if (!fwData) {
         if (firmwareMode) {
@@ -283,8 +280,10 @@ downloadFirmware(IntelVersionTLV *ver, uint32_t *bootParams)
     
     XYLog("Found device firmware: %s\n", fwname);
     
+    strlcpy(this->loadedFirmwareName, fwname, sizeof(this->loadedFirmwareName));
+    
     if (fwData->getLength() < 644) {
-        XYLog("Invalid size of firmware file (%zu)",
+        XYLog("Invalid size of firmware file (%zu)\n",
               (size_t)fwData->getLength());
         ret = false;
         goto done;
@@ -313,26 +312,11 @@ downloadFirmware(IntelVersionTLV *ver, uint32_t *bootParams)
      *
      * When the event processing receives the notification, then the
      * BTUSB_DOWNLOADING flag will be cleared.
-     *
-     * The firmware loading should not take longer than 5 seconds
-     * and thus just timeout if that happens and fail the setup
-     * of this device.
      */
-    memset(buf, 0, sizeof(buf));
-    ior = m_pUSBDeviceController->interruptPipeRead(resp, sizeof(buf), &actSize, 5000);
-    if (ior != kIOReturnSuccess) {
-        XYLog("waiting for firmware download done timeout\n");
+    if (!waitForDownloadDone()) {
         resetToBootloader();
         ret = false;
-        goto done;
     }
-    
-    if (resp->evt.evt == 0xff && resp->numCommands == 0x06) {
-        XYLog("Notify: Firmware download done\n");
-        goto done;
-    }
-    
-    ret = false;
     
 done:
     OSSafeReleaseNULL(fwData);
@@ -344,11 +328,13 @@ downloadFirmwareData(IntelVersionTLV *ver, OSData *fwData, uint32_t *bootParams,
 {
     uint32_t cssHeaderVer;
 
-    /* Skip download if firmware has the same version */
+    /* Skip download if the running firmware has the same version. In bootloader mode these fields are the minimum
+     * version the bootloader accepts: a file of exactly that version still has to be loaded.
+     */
     if (firmwareVersion(ver->min_fw_build_nn,
                         ver->min_fw_build_cw,
                         ver->min_fw_build_yy,
-                        fwData, bootParams)) {
+                        fwData, bootParams) && ver->img_type == 0x03) {
         XYLog("Firmware already loaded\n");
         /* Return -EALREADY to indicate that firmware has
          * already been loaded.
@@ -417,6 +403,13 @@ downloadFirmwareData(IntelVersionTLV *ver, OSData *fwData, uint32_t *bootParams,
             return kIOReturnError;
     }
 #else
+    size_t fwLen = fwData->getLength();
+    
+    if (fwLen < RSA_HEADER_LEN || (hwVariant >= 0x17 && fwLen < RSA_HEADER_LEN + ECDSA_HEADER_LEN)) {
+        XYLog("Firmware file too short for its headers (%zu)\n", fwLen);
+        return kIOReturnError;
+    }
+    
     cssHeaderVer = get_unaligned_le32((uint8_t *)fwData->getBytesNoCopy() + CSS_HEADER_OFFSET);
     
     if (cssHeaderVer != 0x00010000) {
@@ -428,7 +421,7 @@ downloadFirmwareData(IntelVersionTLV *ver, OSData *fwData, uint32_t *bootParams,
     
     if (hwVariant <= 0x14) {
         if (sbeType != 0x00) {
-            XYLog("Invalid SBE type for hardware variant (%d)",
+            XYLog("Invalid SBE type for hardware variant (%d)\n",
                   hwVariant);
             return kIOReturnError;
         }
@@ -527,6 +520,22 @@ parseVersionTLV(IntelVersionTLV *version, const uint8_t *versionDataPtr, int len
         XYLog("Truncated TLV version information\n");
 #else
     IntelTLV *tlv;
+    /* The bytes each type's field takes: a TLV with fewer is ignored */
+    auto fieldSize = [](uint8_t type) -> uint8_t {
+        switch (type) {
+            case INTEL_TLV_CNVI_TOP: case INTEL_TLV_CNVR_TOP: case INTEL_TLV_CNVI_BT: case INTEL_TLV_CNVR_BT:
+            case INTEL_TLV_BUILD_NUM: case INTEL_TLV_GIT_SHA1:
+                return 4;
+            case INTEL_TLV_MIN_FW:
+                return 3;
+            case INTEL_TLV_DEV_REV_ID: case INTEL_TLV_TIME_STAMP:
+                return 2;
+            case INTEL_TLV_OTP_BDADDR:
+                return 0;
+            default:
+                return 1;
+        }
+    };
 
     /* Consume Command Complete Status field */
     versionDataPtr++;
@@ -539,7 +548,11 @@ parseVersionTLV(IntelVersionTLV *version, const uint8_t *versionDataPtr, int len
      */
     while (len > 0) {
         tlv = (IntelTLV *)versionDataPtr;
-        switch (tlv->type) {
+        if (len < (int)sizeof(IntelTLV) || len < (int)sizeof(IntelTLV) + tlv->len) {
+            XYLog("Truncated TLV version information\n");
+            break;
+        }
+        if (tlv->len >= fieldSize(tlv->type)) switch (tlv->type) {
             case INTEL_TLV_CNVI_TOP:
                 version->cnvi_top = get_unaligned_le32(tlv->val);
                 break;
@@ -602,7 +615,8 @@ parseVersionTLV(IntelVersionTLV *version, const uint8_t *versionDataPtr, int len
                 version->sbe_type = tlv->val[0];
                 break;
             case INTEL_TLV_OTP_BDADDR:
-                memcpy(&version->otp_bd_addr, tlv->val, tlv->len);
+                memcpy(&version->otp_bd_addr, tlv->val,
+                       tlv->len < sizeof(version->otp_bd_addr) ? tlv->len : sizeof(version->otp_bd_addr));
                 break;
             case INTEL_TLV_GIT_SHA1:
                 version->git_sha1 = get_unaligned_le32(tlv->val);
@@ -753,13 +767,5 @@ getFirmware(IntelVersionTLV *tlv, char *name, size_t len, const char *suffix)
              INTEL_CNVX_TOP_PACK_SWAB(INTEL_CNVX_TOP_TYPE(tlv->cnvr_top),
                                       INTEL_CNVX_TOP_STEP(tlv->cnvr_top)),
              suffix);
-    return true;
-}
-
-bool IntelBluetoothOpsGen3::
-getFirmwareName(char *fwname, size_t len)
-{
-    strncpy(fwname, this->loadedFirmwareName, len - 1);
-    fwname[len - 1] = '\0';
     return true;
 }

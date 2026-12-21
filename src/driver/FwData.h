@@ -47,6 +47,7 @@ static inline bool uncompressFirmware(unsigned char *dest, uint *destLen, unsign
     stream.avail_out = *destLen;
     stream.zalloc = zcalloc;
     stream.zfree = zcfree;
+    stream.opaque = NULL;
     err = inflateInit(&stream);
     if (err != Z_OK) {
         return false;

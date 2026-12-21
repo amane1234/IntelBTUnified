@@ -55,7 +55,15 @@ findInterface()
     while((candidate = iterator->getNextObject()) != NULL) {
         IOUSBHostInterface* interfaceCandidate = OSDynamicCast(IOUSBHostInterface, candidate);
         if(interfaceCandidate != NULL) {
+            /* The HCI endpoints (interrupt, bulk) are on interface 0; the others carry SCO audio. The order of the
+             * children is not guaranteed. */
+            const StandardUSB::InterfaceDescriptor *desc = interfaceCandidate->getInterfaceDescriptor();
+            if (desc == NULL || desc->bInterfaceNumber != 0) {
+                continue;
+            }
             XYLog("Found interface!!!\n");
+            /* The iterator holds the only reference this method had */
+            interfaceCandidate->retain();
             m_pInterface = interfaceCandidate;
             break;
         }
@@ -75,16 +83,17 @@ void USBDeviceController::
 free()
 {
     XYLog("%s\n", __PRETTY_FUNCTION__);
+    /* Synchronous: a completion that ran after this would use the freed object */
     if (m_pBulkWritePipe) {
-        m_pBulkWritePipe->abort();
+        m_pBulkWritePipe->abort(IOUSBHostIOSource::kAbortSynchronous);
         OSSafeReleaseNULL(m_pBulkWritePipe);
     }
     if (m_pBulkReadPipe) {
-        m_pBulkReadPipe->abort();
+        m_pBulkReadPipe->abort(IOUSBHostIOSource::kAbortSynchronous);
         OSSafeReleaseNULL(m_pBulkReadPipe);
     }
     if (m_pInterruptReadPipe) {
-        m_pInterruptReadPipe->abort();
+        m_pInterruptReadPipe->abort(IOUSBHostIOSource::kAbortSynchronous);
         OSSafeReleaseNULL(m_pInterruptReadPipe);
     }
     if (mReadBuffer) {
@@ -98,10 +107,10 @@ free()
     if (m_pInterface) {
         if (m_pClient && m_pInterface->isOpen(m_pClient)) {
             m_pInterface->close(m_pClient);
-            m_pClient = NULL;
         }
-        m_pInterface = NULL;
+        OSSafeReleaseNULL(m_pInterface);
     }
+    m_pClient = NULL;
     m_pDevice = NULL;
     super::free();
 }
@@ -111,7 +120,12 @@ initConfiguration()
 {
     XYLog("%s\n", __PRETTY_FUNCTION__);
     uint8_t configIndex = 0;
-    uint8_t configNum = m_pDevice->getDeviceDescriptor()->bNumConfigurations;
+    const StandardUSB::DeviceDescriptor *deviceDescriptor = m_pDevice->getDeviceDescriptor();
+    if (!deviceDescriptor) {
+        XYLog("no device descriptor\n");
+        return false;
+    }
+    uint8_t configNum = deviceDescriptor->bNumConfigurations;
     if (configNum == 0) {
         XYLog("config num error (num: %d)\n", configNum);
         return false;
@@ -268,18 +282,24 @@ interruptPipeRead(void *buf, uint32_t buf_size, uint32_t *size, uint32_t timeout
         IOLockLock(_hciLock);
         // The completion can run before this point: look at mIntDone before sleeping, and again after every wakeup.
         while (!mIntDone) {
-            if (IOLockSleepDeadline(_hciLock, this, deadline, THREAD_INTERRUPTIBLE) != THREAD_AWAKENED)
+            if (IOLockSleepDeadline(_hciLock, this, deadline, THREAD_UNINT) != THREAD_AWAKENED)
                 break;
         }
         if (!mIntDone) {
-            // A completion that comes after this (the abort may be asynchronous) is not for the next request.
+            // A completion that comes after this is not for the next request.
             mIntSeq++;
             IOLockUnlock(_hciLock);
-            m_pInterruptReadPipe->abort();
+            // Synchronous: the pending transfer writes into mReadBuffer, which the next request uses too.
+            m_pInterruptReadPipe->abort(IOUSBHostIOSource::kAbortSynchronous);
             XYLog("%s Timeout\n", __FUNCTION__);
             return kIOReturnTimeout;
         }
         InterruptResp resp = mIntResp;
+        // A transfer that failed half way has data too: it is not an event.
+        if (resp.status != kIOReturnSuccess) {
+            IOLockUnlock(_hciLock);
+            return resp.status;
+        }
         if (resp.dataLen <= 0) {
             IOLockUnlock(_hciLock);
             XYLog("%s invalid response size: %d\n", __FUNCTION__, resp.dataLen);
@@ -304,7 +324,7 @@ interruptPipeRead(void *buf, uint32_t buf_size, uint32_t *size, uint32_t timeout
 IOReturn USBDeviceController::
 sendHCIRequest(HciCommandHdr *cmd, uint32_t timeout)
 {
-    uint32_t actualLength;
+    uint32_t actualLength = 0;
     StandardUSB::DeviceRequest request =
     {
         .bmRequestType = makeDeviceRequestbmRequestType(kRequestDirectionOut, kRequestTypeClass, kRequestRecipientDevice),

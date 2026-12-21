@@ -36,6 +36,15 @@ typedef struct __attribute__((packed))
 } HciResponse;
 
 
+/* HCI events */
+#define HCI_EV_CMD_COMPLETE     0x0e
+#define HCI_EV_CMD_STATUS       0x0f
+#define HCI_EV_VENDOR           0xff
+
+/* Intel vendor events: the byte after the event header (HciResponse.numCommands) */
+#define INTEL_EV_BOOTUP         0x02
+#define INTEL_EV_SECURE_SEND    0x06
+
 /* HCI timeouts (ms) */
 #define HCI_INIT_TIMEOUT        10000   /* 10 seconds */
 #define HCI_CMD_TIMEOUT         2000    /*  2 seconds */

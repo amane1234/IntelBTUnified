@@ -19,7 +19,9 @@ touch src/lib.rs
 # no-redzone: kernel code must not use the red zone below the stack pointer (clang -mkernel does the same)
 cargo rustc --release --lib --crate-type=staticlib ${TARGET:+--target "$TARGET"} -- \
     -C lto=fat -C embed-bitcode=yes -C no-redzone=yes --emit=obj="$out"
-undefined=$(nm -u "$out" | awk '{print $NF}' | sort -u)
+# on its own: in a pipe its failure would go unnoticed and the check below would pass with no symbols
+undefined=$(nm -u "$out")
+undefined=$(echo "$undefined" | awk 'NF {print $NF}' | sort -u)
 echo "undefined symbols: $(echo $undefined | tr '\n' ' ')"
 for symbol in $undefined; do
     case $symbol in

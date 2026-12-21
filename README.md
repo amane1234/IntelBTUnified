@@ -191,11 +191,11 @@ make                               # every firmware → build/IntelBTUnified.kex
 make DEBUG=1                       # with DBGLOG
 make dist                          # builds dist/IntelBTUnified-<version>.zip
 make RUST=0                        # without Rust: the original C++ parsers instead of IntelBTCoreRust
-make -C tests                      # host tests: the Rust parsers against the C++ (needs clang++)
+make -C tests                      # host tests: Rust parsers against the C++, driver against a simulated controller
 ```
 
 To include only some firmwares, `FW` takes space-separated glob patterns (`make FW="ibt-XXXX-YYYY*"`; `ls fw/` lists the files,
-the `ibt-XXXX-YYYY` name comes from the log: `Found device firmware …`). Run `make clean` when you change `FW`.
+the `ibt-XXXX-YYYY` name comes from the log: `Found device firmware …`).
 
 ## What changed from the originals
 
@@ -227,7 +227,18 @@ the `ibt-XXXX-YYYY` name comes from the log: `Found device firmware …`). Run `
   every offset checked. The C++ read past its buffers on malformed data: a TLV running past the 256-byte event, and an OTP BD address
   TLV copied with its own length (up to 255 bytes) into a 6-byte field on the stack; a `.ddc` entry of 253 or more bytes overflowed the
   256-byte command buffer, and one of 255 made the loop never advance. Well-formed data gives the same commands as before
-  (`make -C tests` compares them). `make RUST=0` builds the C++.
+  (`make -C tests` compares them). `make RUST=0` builds the C++, which now has the same checks.
+- **Fixes not run on hardware yet** (checked by compiling and against a simulated controller, `tests/driver_sim.cpp`):
+  - Answers from the controller are matched to the command: any event used to count as the answer, so one unrelated event shifted all
+    the later ones. Refused commands, refused firmware fragments and a firmware rejected by the bootloader are now errors.
+  - A bootloader whose minimum version equals the file's was taken for "firmware already loaded" and booted without firmware.
+  - 7265/3165/3168: the answer to each patch command is compared with the one in the `.bseq` file, as Linux does; if it differs the
+    patch is deactivated instead of activated. 8260/8265: they boot from the address in the firmware file instead of 0.
+  - `fw_name` was always `(already running)` on the chips with the legacy version format (9260, AX200, AX201…), and could name a file
+    that is not in the kext.
+  - USB: a read that timed out was aborted without waiting, so it could still write into the buffer of the next one or complete on a
+    freed object; failed transfers with data counted as events; the interface is retained and must be number 0 (HCI).
+  - The random-address hook also accepts HCI requests with `bRequest` 0xE0, and `ibtp: routed …` is only logged when the hook is in place.
 
 ## Layout
 
@@ -238,7 +249,7 @@ src/driver/             IOKit driver and Intel protocol (Gen1/2/3), derived from
 fw/                     .sfi/.ddc firmware (Linux linux-firmware, license in licenses/)
 scripts/                generators for Devices.h, Info.plist, FwBinary.cpp and kmod_info
 IntelBTCoreRust/        Rust parsers of controller data and firmware files (linked into the kext)
-tests/                  host tests of IntelBTCoreRust against the C++ it replaced
+tests/                  host tests: IntelBTCoreRust against the C++ it replaced, the driver against a simulated controller
 Makefile                build with clang + MacKernelSDK + Lilu headers
 ```
 

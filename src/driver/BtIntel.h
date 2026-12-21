@@ -154,11 +154,24 @@ public:
     
 protected:
     
+    /* Sends cmd and waits for its Command Complete; events of other commands are skipped. The controller refusing
+     * the command (status other than 0) is a failure when event is NULL; otherwise the caller gets the event and
+     * looks at the status itself. */
     bool intelSendHCISync(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, uint32_t *size, int timeout);
     
     bool intelSendHCISyncEvent(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, uint32_t *size, uint8_t syncEvent, int timeout);
     
     bool intelBulkHCISync(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, uint32_t *size, int timeout);
+    
+    /* Reads events until one that match() accepts arrives, for at most timeout ms in total */
+    typedef bool (*EventMatch)(const HciResponse *resp, uint32_t len, uint16_t arg);
+    IOReturn waitForEvent(EventMatch match, uint16_t arg, void *event, uint32_t eventBufSize, uint32_t *size, int timeout);
+    
+    /* The Intel vendor event INTEL_EV_* */
+    IOReturn waitForVendorEvent(uint8_t type, void *event, uint32_t eventBufSize, uint32_t *size, int timeout);
+    
+    /* After the firmware is sent: the bootloader's notification, false when it does not come or reports a failure */
+    bool waitForDownloadDone();
     
 protected:
     USBDeviceController *m_pUSBDeviceController;

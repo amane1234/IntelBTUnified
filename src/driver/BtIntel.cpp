@@ -53,18 +53,109 @@ free()
     super::free();
 }
 
+IOReturn BtIntel::
+waitForEvent(EventMatch match, uint16_t arg, void *event, uint32_t eventBufSize, uint32_t *size, int timeout)
+{
+    uint64_t now, deadline, left;
+    uint32_t len = 0;
+    
+    /* One deadline for all the reads: a controller that keeps sending other events must not extend it. */
+    clock_interval_to_deadline(timeout, kMillisecondScale, &deadline);
+    while (true) {
+        clock_get_uptime(&now);
+        if (now >= deadline)
+            return kIOReturnTimeout;
+        absolutetime_to_nanoseconds(deadline - now, &left);
+        IOReturn ret = m_pUSBDeviceController->interruptPipeRead(event, eventBufSize, &len, (uint32_t)(left / 1000000) + 1);
+        if (ret != kIOReturnSuccess)
+            return ret;
+        if (match((const HciResponse *)event, len, arg)) {
+            if (size)
+                *size = len;
+            return kIOReturnSuccess;
+        }
+        XYLog("%s skipping event 0x%02x (%u bytes)\n", __FUNCTION__, *(uint8_t *)event, len);
+    }
+}
+
+/* Command Complete: event, length, number of commands, opcode (2), status, ...
+ * Command Status:   event, length, status, number of commands, opcode (2). Only a failed one ends the command. */
+static bool
+matchCommandEnd(const HciResponse *resp, uint32_t len, uint16_t opcode)
+{
+    const uint8_t *raw = (const uint8_t *)resp;
+    
+    if (len < 6)
+        return false;
+    if (raw[0] == HCI_EV_CMD_COMPLETE)
+        return (raw[3] | raw[4] << 8) == opcode;
+    return raw[0] == HCI_EV_CMD_STATUS && raw[2] != 0 && (raw[4] | raw[5] << 8) == opcode;
+}
+
+static bool
+matchEventCode(const HciResponse *resp, uint32_t len, uint16_t code)
+{
+    return len >= HCI_EVENT_HDR_SIZE && resp->evt.evt == code;
+}
+
+static bool
+matchVendorEvent(const HciResponse *resp, uint32_t len, uint16_t type)
+{
+    return len > HCI_EVENT_HDR_SIZE && resp->evt.evt == HCI_EV_VENDOR && resp->numCommands == type;
+}
+
+IOReturn BtIntel::
+waitForVendorEvent(uint8_t type, void *event, uint32_t eventBufSize, uint32_t *size, int timeout)
+{
+    return waitForEvent(matchVendorEvent, type, event, eventBufSize, size, timeout);
+}
+
+bool BtIntel::
+waitForDownloadDone()
+{
+    /* event, length, INTEL_EV_SECURE_SEND, result, opcode (2), status */
+    uint8_t buf[CMD_BUF_MAX_SIZE];
+    uint32_t actLen = 0;
+    
+    /* The firmware loading should not take longer than 5 seconds and thus just timeout if that happens and fail
+     * the setup of this device. */
+    if (waitForVendorEvent(INTEL_EV_SECURE_SEND, buf, sizeof(buf), &actLen, 5000) != kIOReturnSuccess) {
+        XYLog("waiting for firmware download done timeout\n");
+        return false;
+    }
+    if (actLen >= 7 && buf[3] != 0) {
+        XYLog("Firmware rejected by the bootloader (result 0x%02x status 0x%02x)\n", buf[3], buf[6]);
+        return false;
+    }
+    XYLog("Notify: Firmware download done\n");
+    return true;
+}
+
 bool BtIntel::
 intelSendHCISync(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, uint32_t *size, int timeout)
 {
 //    XYLog("%s cmd: 0x%02x len: %d\n", __PRETTY_FUNCTION__, cmd->opcode, cmd->len);
     IOReturn ret;
+    uint8_t buf[CMD_BUF_MAX_SIZE];
+    uint16_t opcode = OSSwapLittleToHostInt16(cmd->opcode);
+    const uint8_t *raw = (const uint8_t *)(event ? event : buf);
+    
     if ((ret = m_pUSBDeviceController->sendHCIRequest(cmd, timeout)) != kIOReturnSuccess) {
         XYLog("%s sendHCIRequest failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
         return false;
     }
-    if ((ret = m_pUSBDeviceController->interruptPipeRead(event, eventBufSize, size, timeout)) != kIOReturnSuccess) {
-        XYLog("%s interruptPipeRead failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
+    ret = waitForEvent(matchCommandEnd, opcode, event ? event : buf, event ? eventBufSize : (uint32_t)sizeof(buf), size, timeout);
+    if (ret != kIOReturnSuccess) {
+        XYLog("%s no answer to command 0x%04x: %s %d\n", __FUNCTION__, opcode, m_pUSBDeviceController->stringFromReturn(ret), ret);
         return false;
+    }
+    if (raw[0] == HCI_EV_CMD_STATUS) {
+        XYLog("%s command 0x%04x failed (status 0x%02x)\n", __FUNCTION__, opcode, raw[2]);
+        return false;
+    }
+    if (raw[5] != 0) {
+        XYLog("%s command 0x%04x completed with status 0x%02x\n", __FUNCTION__, opcode, raw[5]);
+        return event != NULL;
     }
     return true;
 }
@@ -73,24 +164,18 @@ bool BtIntel::
 intelSendHCISyncEvent(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, uint32_t *size, uint8_t syncEvent, int timeout)
 {
     IOReturn ret;
+    if (!event || eventBufSize == 0)
+        return false;
     if ((ret = m_pUSBDeviceController->sendHCIRequest(cmd, timeout)) != kIOReturnSuccess) {
         XYLog("%s sendHCIRequest failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
         return false;
     }
-    if (!event || eventBufSize == 0)
+    ret = waitForEvent(matchEventCode, syncEvent, event, eventBufSize, size, timeout);
+    if (ret != kIOReturnSuccess) {
+        XYLog("%s event 0x%02x not received: %s %d\n", __FUNCTION__, syncEvent, m_pUSBDeviceController->stringFromReturn(ret), ret);
         return false;
-    /* Every read has its own timeout, but a controller that keeps sending other events would never end the loop. */
-    for (int attempt = 0; attempt < 32; attempt++) {
-        ret = m_pUSBDeviceController->interruptPipeRead(event, eventBufSize, size, timeout);
-        if (ret != kIOReturnSuccess) {
-            XYLog("%s interruptPipeRead failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
-            break;
-        }
-        if (*(uint8_t *)event == syncEvent) {
-            return true;
-        }
     }
-    return false;
+    return true;
 }
 
 bool BtIntel::
@@ -114,6 +199,8 @@ securedSend(uint8_t fragmentType, uint32_t len, const uint8_t *fragment)
 {
     bool ret = true;
     uint8_t buf[CMD_BUF_MAX_SIZE];
+    uint8_t evt[CMD_BUF_MAX_SIZE];
+    uint32_t evtLen = 0;
     HciCommandHdr *hciCommand = (HciCommandHdr *)buf;
     
     while (len > 0) {
@@ -125,9 +212,14 @@ securedSend(uint8_t fragmentType, uint32_t len, const uint8_t *fragment)
         hciCommand->data[0] = fragmentType;
         memcpy(hciCommand->data + 1, fragment, fragment_len);
         
-        if (!(ret = intelBulkHCISync(hciCommand, NULL, 0, NULL, HCI_INIT_TIMEOUT))) {
+        if (!(ret = intelBulkHCISync(hciCommand, evt, sizeof(evt), &evtLen, HCI_INIT_TIMEOUT))) {
             XYLog("secure send failed\n");
             return ret;
+        }
+        /* The bootloader acknowledges every fragment with a Command Complete: stop at the first one it refuses. */
+        if (evtLen >= 6 && evt[0] == HCI_EV_CMD_COMPLETE && (evt[3] | evt[4] << 8) == 0xfc09 && evt[5] != 0) {
+            XYLog("secure send refused (fragment type %u, status 0x%02x)\n", fragmentType, evt[5]);
+            return false;
         }
         
         len -= fragment_len;
@@ -195,8 +287,6 @@ bool BtIntel::
 intelBoot(uint32_t bootAddr)
 {
     uint8_t buf[CMD_BUF_MAX_SIZE];
-    uint32_t actLen = 0;
-    HciResponse *resp = (HciResponse *)buf;
     
     if (!sendIntelReset(bootAddr)) {
         XYLog("Intel Soft Reset failed\n");
@@ -211,8 +301,8 @@ intelBoot(uint32_t bootAddr)
      * 1 second. However if that happens, then just fail the setup
      * since something went wrong.
      */
-    IOReturn ret = m_pUSBDeviceController->interruptPipeRead(buf, sizeof(buf), &actLen, 1000);
-    if (ret != kIOReturnSuccess || actLen <= 0) {
+    IOReturn ret = waitForVendorEvent(INTEL_EV_BOOTUP, buf, sizeof(buf), NULL, 1000);
+    if (ret != kIOReturnSuccess) {
         XYLog("Intel boot failed\n");
         if (ret == kIOReturnTimeout) {
             XYLog("Reset to bootloader\n");
@@ -220,11 +310,8 @@ intelBoot(uint32_t bootAddr)
         }
         return false;
     }
-    if (resp->evt.evt == 0xff && resp->numCommands == 0x02) {
-        XYLog("Notify: Device reboot done\n");
-        return true;
-    }
-    return false;
+    XYLog("Notify: Device reboot done\n");
+    return true;
 }
 
 bool BtIntel::
@@ -277,13 +364,20 @@ loadDDCConfig(const char *ddcFileName)
      * Length (1 byte), DDC ID (2 bytes), and DDC value (Length - 2).
      */
     while (fwData->getLength() > fw_ptr - (uint8_t *)fwData->getBytesNoCopy()) {
-        uint8_t cmd_plen = fw_ptr[0] + sizeof(uint8_t);
+        size_t left = fwData->getLength() - (fw_ptr - (uint8_t *)fwData->getBytesNoCopy());
+        size_t cmd_plen = fw_ptr[0] + sizeof(uint8_t);
 
+        if (cmd_plen > left || cmd_plen > CMD_BUF_MAX_SIZE - HCI_COMMAND_HDR_SIZE) {
+            XYLog("Malformed DDC file\n");
+            OSSafeReleaseNULL(fwData);
+            return false;
+        }
         cmd->opcode = OSSwapHostToLittleInt16(0xfc8b);
         cmd->len = cmd_plen;
         memcpy(cmd->data, fw_ptr, cmd->len);
         if (!intelSendHCISync(cmd, NULL, 0, NULL, HCI_INIT_TIMEOUT)) {
             XYLog("Failed to send Intel_Write_DDC\n");
+            OSSafeReleaseNULL(fwData);
             return false;
         }
 

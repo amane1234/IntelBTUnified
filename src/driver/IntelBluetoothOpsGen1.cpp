@@ -58,8 +58,6 @@ setup()
      */
     fwData = getFirmware(&ver, fwname, sizeof(fwname));
     
-    strncpy(this->loadedFirmwareName, fwname, sizeof(this->loadedFirmwareName));
-    
     /* fw_patch_num indicates the version of patch the device currently
      * have. If there is no patch data in the device, it is always 0x00.
      * So, if it is other than 0x00, no need to patch the device again.
@@ -72,6 +70,8 @@ setup()
     if (!fwData) {
         goto complete;
     }
+    
+    strlcpy(this->loadedFirmwareName, fwname, sizeof(this->loadedFirmwareName));
     
     fw_ptr = (uint8_t *)fwData->getBytesNoCopy();
     
@@ -151,6 +151,9 @@ exit_mfg_disable:
     goto complete;
     
 exit_mfg_deactivate:
+    OSSafeReleaseNULL(fwData);
+    /* Nothing of the file stays active */
+    this->loadedFirmwareName[0] = '\0';
     /* Patching failed. Disable the manufacturer mode with reset and
      * deactivate the downloaded firmware patches.
      */
@@ -307,6 +310,13 @@ patching(OSData *fwData, const uint8_t **fw_ptr, bool *disablePatch)
     
     if (!intelSendHCISyncEvent(hciCmd, resp, sizeof(respBuf), &actRespLen, evt->evt, HCI_INIT_TIMEOUT)) {
         XYLog("sending Intel patch command (0x%4.4x) failed\n", hciCmd->opcode);
+        return false;
+    }
+    
+    /* The answer has to be the one in the file: another one means that the controller refused the command. */
+    if (actRespLen != HCI_EVENT_HDR_SIZE + (uint32_t)evt->len ||
+        memcmp(respBuf + HCI_EVENT_HDR_SIZE, evtParam, evt->len) != 0) {
+        XYLog("mismatch event for Intel patch command (0x%4.4x)\n", hciCmd->opcode);
         return false;
     }
     
