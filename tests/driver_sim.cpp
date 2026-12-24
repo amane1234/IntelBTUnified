@@ -443,6 +443,23 @@ int main() {
         r = run(missing, new IntelBluetoothOpsGen3);
         CHECK(r.ok && r.name.empty() && r.status == "already running, file not in the kext: ibt-19-5-4.sfi" && missing.bootloaderResets == 0);
     }
+    for (bool same : {true, false}) {
+        g_case = "AX201 whose running firmware reports another revision (kernel bug 215187)";
+        FakeChip c = legacy(0x13, 16, 4, "ibt-19-16-4.sfi");
+        const Bytes image = c.image;
+        const uint8_t *build = nullptr;
+        for (size_t p = 0; p < image.size(); p += 3 + image[p + 2])
+            if (image[p] == 0x0e && image[p + 1] == 0xfc) { build = &image[p + 7]; break; }
+        c.operationalVersion = {0x37, 0x13, 16, 0x23, 0, (uint8_t)(build[0] ^ !same), build[1], build[2], 0};
+        FakeChip cold = c;
+        Result r = run(cold, new IntelBluetoothOpsGen3);
+        CHECK(r.ok && r.status == "loaded: ibt-19-16-4.sfi" && cold.fragments > 0);
+        c.operational = true;
+        r = run(c, new IntelBluetoothOpsGen3);
+        CHECK(r.ok && c.bootloaderResets == 0 && c.fragments == 0 && r.name == (same ? "ibt-19-16-4.sfi" : ""));
+        CHECK(r.status == (same ? "already running: ibt-19-16-4.sfi"
+                                : "already running another version, a full shutdown loads the one of the kext: ibt-19-16-4.sfi"));
+    }
     {
         g_case = "status after loading";
         FakeChip c = legacy(0x13, 0, 4, "ibt-19-0-4.sfi");

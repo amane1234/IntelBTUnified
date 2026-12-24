@@ -17,7 +17,7 @@ STUB_HEADERS = IOKit/IOLib.h IOKit/IOTypes.h IOKit/IOService.h IOKit/IOLocks.h I
                pexpert/pexpert.h
 # FW_DIRS=../fw:../fw-gen2-linux: the driver with the firmwares of make GEN2_LINUX=1
 FW_DIRS ?= ../fw
-SIM_FW = 'ibt-0041-0041.*' 'ibt-0291-0291.*' 'ibt-19-0-4.*' 'ibt-20-1-3.*' 'ibt-12-16.*' 'ibt-hw-37.8.*'
+SIM_FW = 'ibt-0041-0041.*' 'ibt-0291-0291.*' 'ibt-19-0-4.*' 'ibt-19-16-4.*' 'ibt-20-1-3.*' 'ibt-12-16.*' 'ibt-hw-37.8.*'
 SIM_FLAGS = -std=gnu++17 -g -O1 -Wall -Wno-sign-compare -Wno-unused-variable -Wno-unused-label -Wno-overloaded-virtual $(SAN) \
             -Ibuild/stubs -Istubs -I$(DRV)
 RUST_SRC = $(wildcard ../IntelBTCoreRust/src/*.rs)

@@ -53,7 +53,8 @@ On an AX210 it shows `v12619` with 1.3.0's firmware and `v13719` with the previo
    both set; Bluetooth without them has not been tested.
 5. Reboot and check:
    - `ioreg -lw0 | grep FirmwareStatus` → `"loaded: ibt-0041-0041.sfi"` on an AX210, or `"already running: …"` if the chip kept its
-     firmware across a reboot without a power cycle (normal). It names the file your controller needs. With `file not in the kext`,
+     firmware across a reboot without a power cycle (normal). It names the file your controller needs. `already running another
+     version` means that a full shutdown will load the kext's. With `file not in the kext`,
      Bluetooth only works until the next full shutdown: build again with that file (or with all of them). (1.3.1 and earlier have
      only `ioreg -rc IntelBluetoothFirmware | grep fw_name`, which says `(already running)` in both cases.)
    - `system_profiler SPBluetoothDataType` → `State: On`.

@@ -203,11 +203,12 @@ download:
     strlcpy(m_neededFirmware, fwname, sizeof(m_neededFirmware));
     fwData = requestFirmwareData(fwname, true);
     if (!fwData) {
-        setStatus(firmwareMode ? "already running, file not in the kext" : "no firmware, file not in the kext");
         if (firmwareMode) {
             /* Firmware has already been loaded */
+            identifyRunning(ver);
             return true;
         }
+        setStatus("no firmware, file not in the kext");
         XYLog("Failed to load Intel firmware file %s\n", fwname);
         return false;
     }
@@ -325,6 +326,35 @@ getFirmware(IntelVersion *ver, IntelBootParams *params,
     }
     
     return true;
+}
+
+/* The last number of the file name is the firmware revision, which the bootloader and the running firmware report with
+ * different values: an AX201 is loaded from ibt-19-16-4.sfi and then asks for ibt-19-16-0.sfi, which does not exist
+ * (https://bugzilla.kernel.org/show_bug.cgi?id=215187; linux-firmware has links for some of the others). Finds the file
+ * of the bootloader, to say what is running. The firmware stays as it is, as in Linux. */
+void IntelBluetoothOpsGen2::
+identifyRunning(IntelVersion *ver)
+{
+    char name[64];
+    uint32_t bootAddr = 0;
+    OSData *fwData = NULL;
+    
+    for (unsigned int revision = 1; revision < 16 && !fwData; revision++) {
+        snprintf(name, sizeof(name), "ibt-%u-%u-%u.sfi", ver->hw_variant, ver->hw_revision, revision);
+        fwData = requestFirmwareData(name, true);
+    }
+    if (!fwData) {
+        setStatus("already running, file not in the kext");
+        return;
+    }
+    strlcpy(m_neededFirmware, name, sizeof(m_neededFirmware));
+    if (firmwareVersion(ver->fw_build_num, ver->fw_build_ww, ver->fw_build_yy, fwData, &bootAddr)) {
+        setStatus("already running");
+        strlcpy(this->loadedFirmwareName, name, sizeof(this->loadedFirmwareName));
+    } else {
+        setStatus("already running another version, a full shutdown loads the one of the kext");
+    }
+    OSSafeReleaseNULL(fwData);
 }
 
 bool IntelBluetoothOpsGen2::

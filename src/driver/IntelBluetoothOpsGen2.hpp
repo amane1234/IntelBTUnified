@@ -40,6 +40,8 @@ protected:
     
 private:
     
+    void identifyRunning(IntelVersion *ver);
+    
     bool getFirmware(IntelVersion *ver, IntelBootParams *params, char *name, size_t len, const char *suffix);
     
     IOReturn downloadFirmwareData(IntelVersion *ver, OSData *fwData, uint32_t *bootParams);
