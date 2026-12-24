@@ -69,6 +69,8 @@ bootloaderSetupTLV(IntelVersionTLV *verTLV)
         return false;
     }
     
+    setDsbr(verTLV);
+    
     getFirmware(verTLV, ddcname, sizeof(ddcname), "ddc");
     
     /* Once the device is running in operational mode, it needs to
@@ -78,6 +80,9 @@ bootloaderSetupTLV(IntelVersionTLV *verTLV)
      * fails to load the file, no need to fail the setup.
      */
     loadDDCConfig(ddcname);
+    
+    /* The transmit power limits and gain of the computer, if its ACPI tables have them */
+    setTransmitPower(verTLV);
     
     /* Read the Intel version information after loading the FW  */
     if (!readVersionTLV(&newVerTLV)) {
@@ -264,6 +269,9 @@ downloadFirmware(IntelVersionTLV *ver, uint32_t *bootParams)
      */
     if (ver->img_type == 0x03) {
         firmwareMode = true;
+        checkBdaddr();
+    } else if (isZeroBdaddr(&ver->otp_bd_addr)) {
+        XYLog("No device address configured\n");
     }
     
     getFirmware(ver, fwname, sizeof(fwname), "sfi");

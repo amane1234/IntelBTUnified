@@ -25,8 +25,10 @@ An ID that is not in the table is rejected instead of being silently treated as 
 
 `fw/` holds the files the driver uploads to the chip. Since 1.3.0 (first in 1.3.0b1) the AX210's `ibt-0041-0041.sfi` comes from
 [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware) (`BT_Solar_REL82251_23.50.26393.82251`, built 2026-09-23,
-commit `52745e5d9b2b`). Up to 1.2.0 it was the October 2023 build that came with IntelBluetoothFirmware. The other files are the
-ones IntelBluetoothFirmware ships (last updated there in February 2024).
+commit `52745e5d9b2b`). Up to 1.2.0 it was the October 2023 build that came with IntelBluetoothFirmware. After 1.3.1 the files of the
+other chips come from linux-firmware too (as of 2026-12-24, not tried on hardware), except those of 9260, 9560, AX200 and AX201,
+which are still the ones IntelBluetoothFirmware ships: it went back to them on purpose. `make GEN2_LINUX=1` uses linux-firmware's for
+these chips as well ([details](docs/LINUX_DEFAULTS.md#firmware-of-9260-9560-ax200-and-ax201)).
 
 The chip keeps its firmware across a restart, so a new firmware only loads after a full shutdown. To see which one is running:
 
@@ -69,6 +71,9 @@ On an AX210 it shows `v12619` with 1.3.0's firmware and `v13719` with the previo
 | `-btlfxallowanyaddr` | Skips the "same address as the internal module" check (macOS 12.4+). |
 | `-btlfxnvramcheck` | Skips the internal-controller NVRAM check, instead of setting the NVRAM variables of step 4 (macOS 14 or earlier; ignored from macOS 15). |
 | `-btlfxa2dpcheck` | From 1.3.1, off by default. Patches `bluetoothd` so Apple headphones (AirPods, Beats…) that connect without sound can start A2DP ([#462](https://github.com/OpenIntelWireless/IntelBluetoothFirmware/issues/462)). Experimental, see below. |
+| `-ibthostdefaults` | After 1.3.1, off by default. Sends the power and speed defaults of Linux' Bluetooth core that `bluetoothd` has not set itself. Experimental, see [Linux defaults](docs/LINUX_DEFAULTS.md). |
+| `-ibtnoidle` | Keeps the firmware driver in the power plane after loading the firmware, as up to 1.3.1, which prevents the controller from suspending when idle. Try it if Bluetooth lags or drops after a while without use. |
+| `-ibtnoacpi` | Ignores the transmit power tables of the computer (ACPI `BRDS` and `PPAG`). |
 | `-ibtnoevict` | Does not evict patched pages before a pagein (see below). Only for diagnosis: brings back the `bluetoothd` crash loop. |
 | `-ibtnorevalidate` | Does not validate patched pages with their original bytes (see below). Only for diagnosis: leaves `bluetoothd` exposed to the "Code Signature Invalid" kills described below. |
 
@@ -190,6 +195,7 @@ make deps                          # clone MacKernelSDK and Lilu (commits pinned
 make                               # every firmware → build/IntelBTUnified.kext
 make DEBUG=1                       # with DBGLOG
 make dist                          # builds dist/IntelBTUnified-<version>.zip
+make GEN2_LINUX=1                  # linux-firmware's firmware for 9260/9560/AX200/AX201 too
 make RUST=0                        # without Rust: the original C++ parsers instead of IntelBTCoreRust
 make -C tests                      # host tests: Rust parsers against the C++, driver against a simulated controller
 ```
@@ -228,6 +234,9 @@ the `ibt-XXXX-YYYY` name comes from the log: `Found device firmware …`).
   TLV copied with its own length (up to 255 bytes) into a 6-byte field on the stack; a `.ddc` entry of 253 or more bytes overflowed the
   256-byte command buffer, and one of 255 made the loop never advance. Well-formed data gives the same commands as before
   (`make -C tests` compares them). `make RUST=0` builds the C++, which now has the same checks.
+- **Linux defaults, not run on hardware yet:** the driver lets the controller suspend when idle once the firmware is loaded, waits 5 s
+  for it to boot, and applies the transmit power tables of the computer; newer firmwares. The whole list, with what is left out and
+  why: [docs/LINUX_DEFAULTS.md](docs/LINUX_DEFAULTS.md).
 - **Fixes not run on hardware yet** (checked by compiling and against a simulated controller, `tests/driver_sim.cpp`):
   - Answers from the controller are matched to the command: any event used to count as the answer, so one unrelated event shifted all
     the later ones. Refused commands, refused firmware fragments and a firmware rejected by the bootloader are now errors.
@@ -247,6 +256,8 @@ devices.txt             chip table (single source of truth)
 src/IntelBTUnified.cpp  Lilu plugin: HCI patch + bluetoothd/BlueTool patches
 src/driver/             IOKit driver and Intel protocol (Gen1/2/3), derived from IntelBluetoothFirmware
 fw/                     .sfi/.ddc firmware (Linux linux-firmware, license in licenses/)
+fw-gen2-linux/          linux-firmware's versions for 9260/9560/AX200/AX201 (make GEN2_LINUX=1)
+docs/                   LINUX_DEFAULTS.md: what Linux does by default and what is ported
 scripts/                generators for Devices.h, Info.plist, FwBinary.cpp and kmod_info
 IntelBTCoreRust/        Rust parsers of controller data and firmware files (linked into the kext)
 tests/                  host tests: IntelBTCoreRust against the C++ it replaced, the driver against a simulated controller

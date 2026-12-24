@@ -25,6 +25,7 @@
 #include <kern/thread_call.h>
 
 #include "Devices.h"
+#include "driver/HostDefaults.h"
 
 #define MODULE_IBTP  "ibtp"
 #define MODULE_BTLFX "btlfx"
@@ -34,6 +35,7 @@
 #define INTEL_VENDOR_ID             0x8087
 #define HCI_OP_RESET                0x0c03
 #define HCI_OP_LE_SET_SCAN_PARAM    0x200B
+#define HCI_OP_LE_SET_EXT_SCAN_PARAM 0x2041
 #define HCI_OP_LE_SET_RANDOM_ADDR   0x2005
 #define HCI_CMD_HDR_SIZE            3
 #define MAX_HCI_BUF_LEN             255
@@ -85,17 +87,17 @@ static IOReturn newHostDeviceRequest(void *that, IOService *provider, StandardUS
 // que esta enviando el scan. El comando extra nunca espera mas de esto.
 static constexpr unsigned int kExtraTimeoutMS = 1000;
 
-static void sendRandomAddress(void *that, IOService *provider, unsigned int timeout) {
+static IOReturn sendCommand(void *that, IOService *provider, const uint8_t *command, uint16_t commandSize, unsigned int timeout) {
     StandardUSB::DeviceRequest req {};
     req.bmRequestType = makeDeviceRequestbmRequestType(kRequestDirectionOut, kRequestTypeClass, kRequestRecipientInterface);
     req.bRequest = 0xE0;
     req.wValue = 0;
     req.wIndex = 0;
-    req.wLength = sizeof(randomAddrCmd);
-    unsigned int len = sizeof(randomAddrCmd);
+    req.wLength = commandSize;
+    unsigned int len = commandSize;
 
     IOReturn ret = kIOReturnNoMemory;
-    auto desc = IOBufferMemoryDescriptor::withBytes(randomAddrCmd, sizeof(randomAddrCmd), kIODirectionOut);
+    auto desc = IOBufferMemoryDescriptor::withBytes(command, commandSize, kIODirectionOut);
     if (desc) {
         ret = desc->prepare(kIODirectionOut);
         if (ret == kIOReturnSuccess) {
@@ -105,9 +107,85 @@ static void sendRandomAddress(void *that, IOService *provider, unsigned int time
         }
         desc->release();
     }
+    return ret;
+}
+
+static void sendRandomAddress(void *that, IOService *provider, unsigned int timeout) {
+    IOReturn ret = sendCommand(that, provider, randomAddrCmd, sizeof(randomAddrCmd), timeout);
     SYSLOG(MODULE_IBTP, "[PATCH] Sending random address HCI: 0x%x", ret);
     if (ret != kIOReturnSuccess)
         __atomic_store_n(&randomAddrSent, 0, __ATOMIC_SEQ_CST);  // reintentar en el siguiente scan
+}
+
+// Opt-in (-ibthostdefaults): los valores por defecto que Linux envia a todo controlador tras el HCI_Reset (ver
+// driver/HostDefaults.h). Se envian una vez por reset, con el primer scan (bluetoothd ya ha terminado de inicializar el
+// controlador), y solo los que bluetoothd no haya fijado el mismo desde ese reset.
+static bool hostDefaultsEnabled = false;
+enum : uint32_t {
+    HostSetLinkPolicy = 1u << 0,
+    HostSetDataLength = 1u << 1,
+    HostSetPhy        = 1u << 2,
+    HostDefaultsSent  = 1u << 3,
+};
+static uint32_t hostDefaultsState = 0;
+
+// Los controladores suelen aceptar un solo comando pendiente, y la respuesta le llega a bluetoothd, no a este hook: en su
+// lugar se espera mas de lo que tardan estos comandos, que solo guardan un valor.
+static constexpr unsigned int kHostDefaultGapMS = 20;
+
+static void sendHostDefault(void *that, IOService *provider, const char *name, const uint8_t *command, uint16_t size, unsigned int timeout) {
+    IOReturn ret = sendCommand(that, provider, command, size, timeout);
+    SYSLOG(MODULE_IBTP, "host default: %s: 0x%x", name, ret);
+    IOSleep(kHostDefaultGapMS);
+}
+
+static void sendHostDefaults(void *that, IOService *provider, unsigned int timeout) {
+    if (!__atomic_load_n(&ibtHostDefaultsReady, __ATOMIC_ACQUIRE))
+        return;
+    uint32_t state = __atomic_fetch_or(&hostDefaultsState, (uint32_t)HostDefaultsSent, __ATOMIC_SEQ_CST);
+    if (state & HostDefaultsSent)
+        return;
+    const IbtHostDefaults d = ibtHostDefaults;
+    SYSLOG(MODULE_IBTP, "host defaults set by bluetoothd: link policy=%d data length=%d PHY=%d",
+           (state & HostSetLinkPolicy) != 0, (state & HostSetDataLength) != 0, (state & HostSetPhy) != 0);
+    // El comando que precede (la direccion aleatoria) tampoco se ha confirmado todavia.
+    IOSleep(kHostDefaultGapMS);
+    if (d.linkPolicy != 0 && !(state & HostSetLinkPolicy)) {
+        const uint8_t command[] { HCI_OP_WRITE_DEF_LINK_POLICY & 0xFF, HCI_OP_WRITE_DEF_LINK_POLICY >> 8, 2,
+            (uint8_t)d.linkPolicy, (uint8_t)(d.linkPolicy >> 8) };
+        sendHostDefault(that, provider, "link policy", command, sizeof(command), timeout);
+    }
+    if (d.leTxLen != 0 && !(state & HostSetDataLength)) {
+        const uint8_t command[] { HCI_OP_LE_WRITE_DEF_DATA_LEN & 0xFF, HCI_OP_LE_WRITE_DEF_DATA_LEN >> 8, 4,
+            (uint8_t)d.leTxLen, (uint8_t)(d.leTxLen >> 8), (uint8_t)d.leTxTime, (uint8_t)(d.leTxTime >> 8) };
+        sendHostDefault(that, provider, "LE data length", command, sizeof(command), timeout);
+    }
+    if (d.lePhys != 0 && !(state & HostSetPhy)) {
+        const uint8_t command[] { HCI_OP_LE_SET_DEFAULT_PHY & 0xFF, HCI_OP_LE_SET_DEFAULT_PHY >> 8, 3, 0, d.lePhys, d.lePhys };
+        sendHostDefault(that, provider, "LE PHY", command, sizeof(command), timeout);
+    }
+}
+
+// Con cada comando de bluetoothd, antes de enviarlo
+static void trackHostDefaults(void *that, IOService *provider, uint16_t opcode, unsigned int timeout) {
+    switch (opcode) {
+        case HCI_OP_RESET:
+            __atomic_store_n(&hostDefaultsState, 0, __ATOMIC_SEQ_CST);
+            break;
+        case HCI_OP_WRITE_DEF_LINK_POLICY:
+            __atomic_fetch_or(&hostDefaultsState, (uint32_t)HostSetLinkPolicy, __ATOMIC_SEQ_CST);
+            break;
+        case HCI_OP_LE_WRITE_DEF_DATA_LEN:
+            __atomic_fetch_or(&hostDefaultsState, (uint32_t)HostSetDataLength, __ATOMIC_SEQ_CST);
+            break;
+        case HCI_OP_LE_SET_DEFAULT_PHY:
+            __atomic_fetch_or(&hostDefaultsState, (uint32_t)HostSetPhy, __ATOMIC_SEQ_CST);
+            break;
+        case HCI_OP_LE_SET_SCAN_PARAM:
+        case HCI_OP_LE_SET_EXT_SCAN_PARAM:
+            sendHostDefaults(that, provider, timeout);
+            break;
+    }
 }
 
 static IOReturn newHostDeviceRequest(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data, IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion, unsigned int timeout) {
@@ -141,6 +219,8 @@ static IOReturn newHostDeviceRequest(void *that, IOService *provider, StandardUS
                 if (__atomic_exchange_n(&randomAddrSent, 1, __ATOMIC_SEQ_CST) == 0)
                     sendRandomAddress(that, provider, timeout);
             }
+            if (hostDefaultsEnabled)
+                trackHostDefaults(that, provider, hdr->opcode, timeout);
             DBGLOG(MODULE_IBTP, "opcode: 0x%04x len: %u wLength: %u async: %d", hdr->opcode, hdr->len, request.wLength, completion != nullptr);
         }
     }
@@ -162,6 +242,7 @@ static void processUSBHost(KernelPatcher &patcher, size_t index, mach_vm_address
     if (kextIOUSBHost.loadIndex != index)
         return;
     makeRandomAddressCommand();
+    hostDefaultsEnabled = checkKernelArgument("-ibthostdefaults");
     KernelPatcher::RouteRequest request {
         "__ZN15IOUSBHostDevice13deviceRequestEP9IOServiceRN11StandardUSB13DeviceRequestEPvP18IOMemoryDescriptorRjP19IOUSBHostCompletionj",
         newHostDeviceRequest,

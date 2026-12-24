@@ -18,6 +18,7 @@
 #include "linux.h"
 #include "Log.h"
 #include "Devices.h"
+#include "BootArgs.h"
 
 #include "IntelBluetoothOpsGen1.hpp"
 #include "IntelBluetoothOpsGen2.hpp"
@@ -97,9 +98,20 @@ bool IntelBluetoothFirmware::start(IOService *provider)
         m_pDevice->setProperty("FirmwareLoaded", false);
         return fail();
     }
+    if (ibtBootArg("-ibthostdefaults"))
+        m_pBTIntel->readHostDefaults();
     m_pBTIntel->getFirmwareName(fwName, sizeof(fwName));
     publishReg(true, fwName);
     cleanUp();
+    /* The driver only needs the controller powered while it loads the firmware. Staying in the power plane after that,
+     * as a child of the IOUSBHostDevice in a power state without kIOPMLowPower, disables the idle suspend of the
+     * device for as long as the system is awake (IOUSBHostFamily.h, "Idle suspend"). Linux lets go of the device here
+     * too (usb_autopm_put_interface() in btusb), and the device can then suspend when whoever uses it allows it.
+     */
+    if (!ibtBootArg("-ibtnoidle")) {
+        PMstop();
+        m_pmStarted = false;
+    }
     return true;
 }
 

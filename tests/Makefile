@@ -9,11 +9,15 @@ SAN = -fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-recover
 CXXFLAGS = -std=c++17 -g -O1 -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-label $(SAN)
 # driver_sim: src/driver as it is, on stubs of the kernel headers it includes (stubs/kernel_stub.h)
 DRV = ../src/driver
-DRV_SRC = $(filter-out $(DRV)/IntelBluetoothFirmware.cpp,$(wildcard $(DRV)/*.cpp))
+# BtAcpi.cpp looks for the ACPI tables in the IORegistry: driver_sim.cpp has its own ibtCopyAcpiPackage()
+DRV_SRC = $(filter-out $(DRV)/IntelBluetoothFirmware.cpp $(DRV)/BtAcpi.cpp,$(wildcard $(DRV)/*.cpp))
 STUB_HEADERS = IOKit/IOLib.h IOKit/IOTypes.h IOKit/IOService.h IOKit/IOLocks.h IOKit/usb/USB.h \
                IOKit/usb/IOUSBHostDevice.h IOKit/usb/IOUSBHostInterface.h libkern/OSKextLib.h libkern/libkern.h \
-               libkern/c++/OSObject.h libkern/c++/OSData.h
-SIM_FW = 'ibt-0041-0041.*' 'ibt-20-1-3.*' 'ibt-12-16.*' 'ibt-hw-37.8.*'
+               libkern/c++/OSObject.h libkern/c++/OSData.h libkern/c++/OSArray.h libkern/c++/OSNumber.h \
+               pexpert/pexpert.h
+# FW_DIRS=../fw:../fw-gen2-linux: the driver with the firmwares of make GEN2_LINUX=1
+FW_DIRS ?= ../fw
+SIM_FW = 'ibt-0041-0041.*' 'ibt-0291-0291.*' 'ibt-20-1-3.*' 'ibt-12-16.*' 'ibt-hw-37.8.*'
 SIM_FLAGS = -std=gnu++17 -g -O1 -Wall -Wno-sign-compare -Wno-unused-variable -Wno-unused-label -Wno-overloaded-virtual $(SAN) \
             -Ibuild/stubs -Istubs -I$(DRV)
 RUST_SRC = $(wildcard ../IntelBTCoreRust/src/*.rs)
@@ -36,9 +40,9 @@ build/stubs/.done: stubs/kernel_stub.h Makefile
 	echo '#include <zlib.h>' > build/stubs/libkern/zlib.h
 	touch $@
 
-build/FwBinary.cpp: ../scripts/gen_fw.py Makefile $(wildcard ../fw/*)
+build/FwBinary.cpp: ../scripts/gen_fw.py Makefile $(wildcard ../fw/* ../fw-gen2-linux/*)
 	mkdir -p build
-	python3 -I ../scripts/gen_fw.py ../fw $@ $(SIM_FW)
+	python3 -I ../scripts/gen_fw.py $(FW_DIRS) $@ $(SIM_FW)
 
 SIM_DEPS = driver_sim.cpp build/FwBinary.cpp build/stubs/.done $(wildcard $(DRV)/*.cpp $(DRV)/*.h $(DRV)/*.hpp)
 

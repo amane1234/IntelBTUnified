@@ -8,13 +8,38 @@
 #include "IntelBluetoothOpsGen2.hpp"
 #include "IntelBluetoothOpsGen3.hpp"
 #include "FwData.h"
+#include "BtAcpi.h"
+#include "HostDefaults.h"
 #include <deque>
 
 bool g_verbose = getenv("VERBOSE") != nullptr;
 uint64_t g_now = 1;
 int gIOServicePlane;
 int g_lateCompletions;
+IOUSBHostPipe *g_pendingPipe;
 ChipPort *g_chip;
+std::string g_bootArgs;
+
+// The ACPI packages of the port of the controller, as nested lists: {"BRDS", {0, {0x12, 1, ...}}}
+struct Acpi {
+    bool list = false;
+    uint32_t value = 0;
+    std::vector<Acpi> items;
+    Acpi(int v) : value((uint32_t)v) {}
+    Acpi(std::initializer_list<Acpi> l) : list(true), items(l) {}
+    OSObject *object() const {
+        if (!list) return OSNumber::withNumber(value, 32);
+        auto a = OSArray::withCapacity(1);
+        for (auto &i : items) { auto o = i.object(); a->setObject(o); o->release(); }
+        return a;
+    }
+};
+static std::vector<std::pair<std::string, Acpi>> g_acpi;
+OSArray *ibtCopyAcpiPackage(IOUSBHostDevice *, const char *method) {
+    for (auto &m : g_acpi)
+        if (m.first == method) return OSDynamicCast(OSArray, m.second.object());
+    return nullptr;
+}
 
 typedef std::vector<uint8_t> Bytes;
 static int g_fail = 0, g_checks = 0;
@@ -43,6 +68,10 @@ struct FakeChip : ChipPort {
     int strays = 0;             // unrelated events before every answer
     int refuseFragment = -1;    // the secure send refused
     uint8_t downloadResult = 0;
+    uint64_t bootDelay = 0;     // ms from the reset to the bootup notification
+    bool hostReads = false;     // answers the reads of readHostDefaults()
+    uint8_t leFeatures1 = 0x09; // 2M and Coded PHY
+    uint16_t refuseOpcode = 0;
     bool wrongPatchAnswer = false, flood = false, failTransfer = false, silent = false;
 
     // what happened
@@ -50,6 +79,8 @@ struct FakeChip : ChipPort {
     int fragments = 0, ddc = 0, bootloaderResets = 0;
     uint32_t bootAddr = 0xffffffff;
     std::vector<int> mfgExits;
+    std::vector<Bytes> commands;    // every command on the control endpoint
+    uint64_t bootAt = 0;
     size_t scriptPos = 0;
     std::deque<Bytes> intr, bulk;
 
@@ -66,6 +97,8 @@ struct FakeChip : ChipPort {
         uint16_t op = c[0] | c[1] << 8;
         if (n != 3u + c[2]) { fprintf(stderr, "bad command length\n"); abort(); }
         if (silent) return;
+        commands.push_back(Bytes(c, c + n));
+        if (op == refuseOpcode) { event(complete(op, {0x0c})); return; }
         if (gen1 && scriptPos < script.size() && !memcmp(&script[scriptPos + 1], c, n)) {
             // the command of the file at this position: answer with its events
             scriptPos += 1 + n;
@@ -96,6 +129,7 @@ struct FakeChip : ChipPort {
                 if (c[3] == 1) { bootloaderResets++; break; }
                 memcpy(&bootAddr, c + 7, 4);
                 operational = true;
+                bootAt = g_now + bootDelay * 1000000ull;
                 event({0xff, 7, 0x02, 0, 0, 0, 0, 0, 0});
                 break;
             case 0xfc11:
@@ -106,9 +140,31 @@ struct FakeChip : ChipPort {
                 ddc++;
                 event(complete(op, {0, c[4], c[5]}));
                 break;
+            case 0x1002: case 0x1003: case 0x2003: case 0x202f: {
+                Bytes p {0};
+                if (hostReads) {
+                    p.resize(op == 0x1002 ? 65 : 9);
+                    if (op == 0x1002) { p[1 + 5] = 0x10; p[1 + 35] = 0x20; }
+                    if (op == 0x1003) { p[1] = 0xbf; p[2] = 0xfe; }     // role switch, sniff; no hold nor park
+                    if (op == 0x2003) { p[1] = 0x20; p[2] = leFeatures1; }
+                    if (op == 0x202f) p = {0, 0xfb, 0x00, 0x48, 0x4f, 0xfb, 0x00, 0x90, 0x42};  // time over the limit
+                }
+                event(complete(op, p));
+                break;
+            }
             default:
                 event(complete(op, {0}));
         }
+    }
+    std::vector<Bytes> sent(uint16_t op) const {
+        std::vector<Bytes> r;
+        for (auto &c : commands) if ((c[0] | c[1] << 8) == op) r.push_back(c);
+        return r;
+    }
+    // the DDC entries sent after the ones of the file
+    std::vector<Bytes> extraDDC(int file) const {
+        auto all = sent(0xfc8b);
+        return std::vector<Bytes>(all.begin() + std::min((size_t)file, all.size()), all.end());
     }
     void bulkOut(const uint8_t *c, size_t n) override {
         if (n != 3u + c[2] || (c[0] | c[1] << 8) != 0xfc09 || c[3] > 3) { fprintf(stderr, "bad secure send\n"); abort(); }
@@ -118,12 +174,15 @@ struct FakeChip : ChipPort {
         if (c[3] == 1 && got[1].size() == image.size() - payload)
             event({0xff, 5, 0x06, downloadResult, 0x09, 0xfc, 0});
     }
+    uint64_t nextEventAt() override { return intr.empty() ? 0 : bootAt; }
     bool read(bool interrupt, Bytes &e, IOReturn &status) override {
         g_now += 1000;
         if (interrupt && failTransfer) { e = complete(0xfc05, {0}); status = kIOReturnNotResponding; return true; }
         if (interrupt && flood) { g_now += 100 * 1000000ull; e = {0xff, 2, 0x55, 1}; return true; }
         auto &q = interrupt ? intr : bulk;
         if (q.empty()) return false;
+        // the bootup notification comes when the firmware is up
+        if (interrupt && g_now < bootAt) return false;
         e = q.front();
         q.pop_front();
         return true;
@@ -132,7 +191,7 @@ struct FakeChip : ChipPort {
 
 struct Result { bool ok; std::string name; uint64_t ms; };
 
-static Result run(FakeChip &chip, BtIntel *bt, bool audioFirst = false) {
+static Result run(FakeChip &chip, BtIntel *bt, bool audioFirst = false, bool hostDefaults = false) {
     IOService client;
     IOUSBHostDevice dev;
     auto hci = new IOUSBHostInterface, audio = new IOUSBHostInterface;
@@ -147,6 +206,7 @@ static Result run(FakeChip &chip, BtIntel *bt, bool audioFirst = false) {
     Result r {false, "", 0};
     if (bt->initWithDevice(&client, &dev)) {
         r.ok = bt->setup();
+        if (hostDefaults) bt->readHostDefaults();
         char name[64];
         bt->getFirmwareName(name, sizeof(name));
         r.name = name;
@@ -319,6 +379,109 @@ int main() {
         CHECK(!c.mfgExits.empty() && c.mfgExits[0] == (wrong ? 1 : 2));
         CHECK(wrong ? c.scriptPos < c.script.size() : c.scriptPos == c.script.size());
         CHECK(r.name == (wrong ? "" : "ibt-hw-37.8.10-fw-1.10.3.11.e.bseq"));
+    }
+    // ---- what Linux configures after booting the firmware
+    const int ddcFile = ddcEntries("ibt-0041-0041.ddc");
+    {
+        g_case = "firmware that takes 3 s to boot";
+        FakeChip c = ax210();
+        c.bootDelay = 3000;
+        CHECK(run(c, new IntelBluetoothOpsGen3).ok && c.bootloaderResets == 0);
+        g_case = "firmware that takes 6 s to boot";
+        FakeChip d = ax210();
+        d.bootDelay = 6000;
+        CHECK(!run(d, new IntelBluetoothOpsGen3).ok);
+    }
+    {
+        g_case = "no ACPI tables: nothing else is sent";
+        FakeChip c = ax210();
+        CHECK(run(c, new IntelBluetoothOpsGen3).ok);
+        CHECK(c.extraDDC(ddcFile).empty() && c.sent(0xfe25).empty() && c.sent(0xfe0b).empty() && c.sent(0xfc0a).empty());
+    }
+    const Acpi brds0 {0, {0x12, 1, 0x50, 0x48, 0x40, 0x38, 0x30, 0x28}};
+    const Acpi ppag {1, {0x12, 0x07}};
+    const std::vector<Bytes> legacySar {
+        {0x8b, 0xfc, 4, 3, 0x31, 0x01, 0x0a}, {0x8b, 0xfc, 4, 3, 0x32, 0x01, 0x0a}, {0x8b, 0xfc, 4, 3, 0x33, 0x01, 0x05},
+        {0x8b, 0xfc, 6, 5, 0x37, 0x01, 0x0a, 9, 8}, {0x8b, 0xfc, 6, 5, 0x38, 0x01, 0x0a, 9, 8},
+        {0x8b, 0xfc, 6, 5, 0x3b, 0x01, 0x0a, 9, 8}, {0x8b, 0xfc, 6, 5, 0x3c, 0x01, 0x0a, 9, 8}};
+    {
+        g_case = "SAR revision 0 and PPAG";
+        g_acpi = {{"BRDS", brds0}, {"PPAG", ppag}};
+        FakeChip c = ax210();
+        CHECK(run(c, new IntelBluetoothOpsGen3).ok);
+        CHECK(c.extraDDC(ddcFile) == legacySar);
+        CHECK(c.sent(0xfe0b) == std::vector<Bytes>({{0x0b, 0xfe, 4, 3, 0, 0, 0}}) && c.sent(0xfe25).empty());
+        g_case = "-ibtnoacpi";
+        g_bootArgs = "-v -ibtnoacpi";
+        FakeChip d = ax210();
+        CHECK(run(d, new IntelBluetoothOpsGen3).ok && d.extraDDC(ddcFile).empty() && d.sent(0xfe0b).empty());
+        g_bootArgs = "";
+        g_case = "SAR and PPAG with the firmware already running";
+        FakeChip e = ax210();
+        e.operational = true;
+        CHECK(run(e, new IntelBluetoothOpsGen3).ok && e.sent(0xfc8b).empty() && e.sent(0xfe0b).empty());
+    }
+    {
+        g_case = "SAR refused by the controller: no PPAG";
+        g_acpi = {{"BRDS", {1, {0x07, 1}, {0x12, 1, 0, 1, 2, 3, 4, 5, 6, 7}}}, {"PPAG", ppag}};
+        FakeChip c = ax210();   // type 0x910: the mutual SAR ends with 0xfe25
+        c.version = tlvVersion(0x910, 0x17, 1, 1, 2, 3, 1);
+        c.version[2] = 0x10; c.version[3] = 0x04; c.version[5] = 0;     // CNVi 0x410, CNVr 0x910
+        c.version[8] = 0x10; c.version[9] = 0x04;
+        c.refuseOpcode = 0xfc8b;
+        CHECK(run(c, new IntelBluetoothOpsGen3).ok && c.sent(0xfe0b).empty());
+    }
+    for (int bad = 0; bad < 4; bad++) {
+        g_case = "tables that are not valid or not enabled";
+        const Acpi tables[] = {{0, {0x12, 1, 0x50}}, {5, {0x12, 1, 1, 1, 1, 1, 1, 1}}, {0, {0x12, 1, 1, {1}, 1, 1, 1, 1}}, {0, {0x12, 0, 1, 1, 1, 1, 1, 1}}};
+        g_acpi = {{"BRDS", tables[bad]}, {"PPAG", ppag}};
+        FakeChip c = ax210();
+        CHECK(run(c, new IntelBluetoothOpsGen3).ok && c.extraDDC(ddcFile).empty());
+        CHECK(c.sent(0xfe0b).size() == (bad == 3 ? 1 : 0));     // the gain only without limits to apply
+    }
+    for (int bad = 0; bad < 4; bad++) {
+        g_case = "PPAG of another domain, disabled or malformed";
+        const Acpi tables[] = {{1, {0x07, 3}}, {1, {0x12, 4}}, {1, 2}, {1, {0x12}}};
+        g_acpi = {{"PPAG", tables[bad]}};
+        FakeChip c = ax210();
+        CHECK(run(c, new IntelBluetoothOpsGen3).ok && c.sent(0xfe0b).empty());
+    }
+    {
+        g_case = "Gale Peak: DSBR, mutual SAR revision 1";
+        g_acpi = {{"BRDS", {1, {0x07, 1}, {0x12, 1, 0, 0x60, 0x50, 0x48, 0x40, 0x38, 0x30, 0x28}}}};
+        FakeChip c = ax210();
+        c.version = tlvVersion(0x02000910, 0x1c, 1, 1, 2, 3, 1);
+        c.operationalVersion = tlvVersion(0x02000910, 0x1c, 3, 1, 2, 3, 1);
+        c.image = file("ibt-0291-0291.sfi");
+        Result r = run(c, new IntelBluetoothOpsGen3);
+        CHECK(r.ok && r.name == "ibt-0291-0291.sfi");
+        CHECK(c.sent(0xfc0a) == std::vector<Bytes>({{0x0a, 0xfc, 2, 0, 0}}));
+        CHECK(c.extraDDC(ddcEntries("ibt-0291-0291.ddc")) == std::vector<Bytes>({
+            {0x8b, 0xfc, 4, 3, 0x9e, 0x01, 1}, {0x8b, 0xfc, 4, 3, 0x9f, 0x01, 0x60}, {0x8b, 0xfc, 4, 3, 0xa0, 0x01, 0x50},
+            {0x8b, 0xfc, 4, 3, 0xa1, 0x01, 0x48}, {0x8b, 0xfc, 4, 3, 0xa2, 0x01, 0x40}, {0x8b, 0xfc, 4, 3, 0xa3, 0x01, 0x05}}));
+        CHECK(c.sent(0xfe25) == std::vector<Bytes>({{0x25, 0xfe, 1, 1}}));
+        g_case = "DSBR refused: the setup goes on";
+        c = ax210();
+        c.version = tlvVersion(0x02000910, 0x1c, 1, 1, 2, 3, 1);
+        c.operationalVersion = tlvVersion(0x02000910, 0x1c, 3, 1, 2, 3, 1);
+        c.image = file("ibt-0291-0291.sfi");
+        c.refuseOpcode = 0xfc0a;
+        CHECK(run(c, new IntelBluetoothOpsGen3).ok);
+    }
+    g_acpi.clear();
+    {
+        g_case = "host defaults";
+        FakeChip c = ax210();
+        c.hostReads = true;
+        CHECK(run(c, new IntelBluetoothOpsGen3, false, true).ok && ibtHostDefaultsReady);
+        CHECK(ibtHostDefaults.linkPolicy == 5 && ibtHostDefaults.leTxLen == 251 && ibtHostDefaults.leTxTime == 17040 && ibtHostDefaults.lePhys == 7);
+        g_case = "host defaults, AX200: no Coded PHY";
+        FakeChip d = legacy(0x14, 1, 3, "ibt-20-1-3.sfi");
+        d.hostReads = true;
+        CHECK(run(d, new IntelBluetoothOpsGen3, false, true).ok && ibtHostDefaultsReady && ibtHostDefaults.lePhys == 3);
+        g_case = "host defaults, controller that does not answer them";
+        FakeChip e = ax210();
+        CHECK(run(e, new IntelBluetoothOpsGen3, false, true).ok && !ibtHostDefaultsReady);
     }
     printf("driver: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail != 0;

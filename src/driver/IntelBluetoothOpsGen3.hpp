@@ -50,6 +50,8 @@ enum {
     INTEL_TLV_GIT_SHA1
 };
 
+struct SarLimits;
+
 class IntelBluetoothOpsGen3 : public IntelBluetoothOpsGen2 {
     OSDeclareDefaultStructors(IntelBluetoothOpsGen3)
     
@@ -76,6 +78,19 @@ private:
     bool getFirmware(IntelVersionTLV *tlv, char *name, size_t len, const char *suffix);
     
     bool downloadFirmware(IntelVersionTLV *ver, uint32_t *bootParams);
+    
+    /* IntelBluetoothOpsGen3Power.cpp */
+    void setDsbr(IntelVersionTLV *ver);
+    
+    void setTransmitPower(IntelVersionTLV *ver);
+    
+    bool setSar(IntelVersionTLV *ver);
+    
+    bool sendLegacySar(const SarLimits *sar);
+    
+    bool sendMutualSar(const SarLimits *sar);
+    
+    void setPpag(IntelVersionTLV *ver);
     
     IOReturn downloadFirmwareData(IntelVersionTLV *ver, OSData *fwData, uint32_t *bootParams, uint8_t hwVariant, uint8_t sbeType);
 };

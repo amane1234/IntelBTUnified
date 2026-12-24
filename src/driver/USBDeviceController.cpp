@@ -9,6 +9,7 @@
 #include "USBDeviceController.hpp"
 #include "Log.h"
 #include "Hci.h"
+#include "BtAcpi.h"
 
 #define super OSObject
 OSDefineMetaClassAndStructors(USBDeviceController, OSObject)
@@ -371,4 +372,10 @@ const char* USBDeviceController::
 stringFromReturn(IOReturn code)
 {
     return m_pDevice->stringFromReturn(code);
+}
+
+OSArray *USBDeviceController::
+copyAcpiPackage(const char *method)
+{
+    return ibtCopyAcpiPackage(m_pDevice, method);
 }

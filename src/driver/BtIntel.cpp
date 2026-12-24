@@ -298,10 +298,10 @@ intelBoot(uint32_t bootAddr)
      * is done by the operational firmware sending bootup notification.
      *
      * Booting into operational firmware should not take longer than
-     * 1 second. However if that happens, then just fail the setup
+     * 5 seconds. However if that happens, then just fail the setup
      * since something went wrong.
      */
-    IOReturn ret = waitForVendorEvent(INTEL_EV_BOOTUP, buf, sizeof(buf), NULL, 1000);
+    IOReturn ret = waitForVendorEvent(INTEL_EV_BOOTUP, buf, sizeof(buf), NULL, 5000);
     if (ret != kIOReturnSuccess) {
         XYLog("Intel boot failed\n");
         if (ret == kIOReturnTimeout) {
@@ -312,6 +312,25 @@ intelBoot(uint32_t bootAddr)
     }
     XYLog("Notify: Device reboot done\n");
     return true;
+}
+
+bool BtIntel::
+writeDDC(uint16_t id, const uint8_t *value, uint8_t len)
+{
+    uint8_t buf[CMD_BUF_MAX_SIZE];
+    HciCommandHdr *cmd = (HciCommandHdr *)buf;
+    
+    if (len > CMD_BUF_MAX_SIZE - HCI_COMMAND_HDR_SIZE - 3) {
+        return false;
+    }
+    /* Length (1 byte, of what follows), DDC ID (2 bytes) and value */
+    cmd->opcode = OSSwapHostToLittleInt16(0xfc8b);
+    cmd->len = len + 3;
+    cmd->data[0] = len + 2;
+    cmd->data[1] = (uint8_t)id;
+    cmd->data[2] = (uint8_t)(id >> 8);
+    memcpy(cmd->data + 3, value, len);
+    return intelSendHCISync(cmd, NULL, 0, NULL, HCI_CMD_TIMEOUT);
 }
 
 bool BtIntel::

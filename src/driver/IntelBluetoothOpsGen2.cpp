@@ -26,6 +26,8 @@ bootloaderSetup(IntelVersion *ver)
      */
     bootParams = 0x00000000;
     
+    m_codedPhyBroken = true;
+    
     if (!downloadFirmware(ver, &params, &bootParams)) {
         return false;
     }
@@ -125,6 +127,7 @@ downloadFirmware(IntelVersion *ver, IntelBootParams *params, uint32_t *bootParam
     if (ver->fw_variant == 0x23) {
         
         firmwareMode = true;
+        checkBdaddr();
         
         /* SfP and WsP don't seem to update the firmware version on file
          * so version checking is currently possible.
@@ -154,6 +157,13 @@ downloadFirmware(IntelVersion *ver, IntelBootParams *params, uint32_t *bootParam
         XYLog("Unsupported Intel firmware loading method (%u)\n",
               params->limited_cce);
         return false;
+    }
+    
+    /* If the OTP has no valid Bluetooth device address, then there will
+     * also be no valid address for the operational firmware.
+     */
+    if (isZeroBdaddr(&params->otp_bdaddr)) {
+        XYLog("No device address configured\n");
     }
     
 download:

@@ -49,6 +49,9 @@ public:
     
     const char* stringFromReturn(IOReturn code);
     
+    /* See ibtCopyAcpiPackage() */
+    OSArray *copyAcpiPackage(const char *method);
+    
     static void interruptHandler(void *owner, void *parameter, IOReturn status, uint32_t bytesTransferred);
     
 private:

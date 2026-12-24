@@ -45,6 +45,11 @@ typedef struct __attribute__((packed)) {
     uint8_t b[6];
 } bdaddr_t;
 
+static inline bool isZeroBdaddr(const bdaddr_t *addr)
+{
+    return (addr->b[0] | addr->b[1] | addr->b[2] | addr->b[3] | addr->b[4] | addr->b[5]) == 0;
+}
+
 typedef struct __attribute__((packed)) {
     uint8_t type;
     uint8_t len;
@@ -152,6 +157,9 @@ public:
     
     OSData *requestFirmwareData(const char *fwName, bool noWarn = false);
     
+    /* With the operational firmware running: works out ibtHostDefaults (HostDefaults.h) */
+    void readHostDefaults();
+    
 protected:
     
     /* Sends cmd and waits for its Command Complete; events of other commands are skipped. The controller refusing
@@ -173,8 +181,19 @@ protected:
     /* After the firmware is sent: the bootloader's notification, false when it does not come or reports a failure */
     bool waitForDownloadDone();
     
+    /* Sends a command without parameters and copies len bytes of its answer after the status */
+    bool readCommand(uint16_t opcode, uint8_t *data, uint32_t len);
+    
+    /* Warns about Intel's default device address, which several controllers can share */
+    void checkBdaddr();
+    
+    /* One Intel_Write_DDC entry */
+    bool writeDDC(uint16_t id, const uint8_t *value, uint8_t len);
+    
 protected:
     USBDeviceController *m_pUSBDeviceController;
+    /* The legacy bootloader variants don't seem to support the LE Coded PHY although they announce it */
+    bool m_codedPhyBroken;
 };
 
 #endif /* BtIntel_h */
