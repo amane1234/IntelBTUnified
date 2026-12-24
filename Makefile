@@ -2,6 +2,7 @@
 #   make deps      clona MacKernelSDK y Lilu (versiones fijadas)
 #   make           compila build/IntelBTUnified.kext (todos los firmwares)
 #   make FW="ibt-XXXX-*"  incluye solo los firmwares que coincidan con los patrones
+#   make GEN2_LINUX=1     9260/9560/AX200/AX201 con el firmware de linux-firmware (fw-gen2-linux/, ver README)
 #   make DEBUG=1   build de depuracion (DBGLOG activo)
 #   make RUST=0    sin Rust: usa el C++ original en lugar de IntelBTCoreRust (ver src/driver/ibt_core.h)
 #   make dist      genera dist/IntelBTUnified-<version>.zip con todos los firmwares (para GitHub Releases)
@@ -11,6 +12,8 @@ VERSION    := 1.3.1
 BUNDLE_ID  := local.$(NAME)
 FW         ?= *
 RUST       ?= 1
+GEN2_LINUX ?= 0
+FW_DIRS    := fw$(if $(filter 1,$(GEN2_LINUX)),:fw-gen2-linux)
 
 MKSDK_REF  := 3f750085caa17ec3a7880f11c11bf4f48cd6a164
 LILU_REF   := 0515f40b7f2a096adc85e832a4c6104fbd07f936
@@ -57,7 +60,7 @@ all: $(KEXT)
 # Las opciones de la ultima compilacion: el fichero solo cambia cuando cambian ellas, y entonces se rehace todo lo
 # que depende de ellas (antes se quedaban los objetos o los firmwares de la compilacion anterior).
 CONFIG   := $(BUILD)/config.stamp
-OPTIONS  := VERSION=$(VERSION) FW=$(FW) RUST=$(RUST) DEBUG=$(DEBUG)
+OPTIONS  := VERSION=$(VERSION) FW=$(FW) RUST=$(RUST) DEBUG=$(DEBUG) GEN2_LINUX=$(GEN2_LINUX)
 $(CONFIG): FORCE
 	@mkdir -p $(BUILD)
 	@echo '$(OPTIONS)' | cmp -s - $@ 2>/dev/null || echo '$(OPTIONS)' > $@
@@ -75,9 +78,9 @@ $(BUILD)/Devices.h: devices.txt scripts/gen_devices.py
 	@mkdir -p $(BUILD)
 	python3 -I scripts/gen_devices.py $< $@
 
-$(BUILD)/FwBinary.cpp: $(wildcard fw/*) scripts/gen_fw.py $(CONFIG)
+$(BUILD)/FwBinary.cpp: $(wildcard fw/* fw-gen2-linux/*) scripts/gen_fw.py $(CONFIG)
 	@mkdir -p $(BUILD)
-	python3 -I scripts/gen_fw.py fw $@ $(foreach p,$(FW),'$(p)')
+	python3 -I scripts/gen_fw.py $(FW_DIRS) $@ $(foreach p,$(FW),'$(p)')
 
 $(BUILD)/Info.plist: devices.txt scripts/gen_plist.py scripts/gen_devices.py Makefile
 	@mkdir -p $(BUILD)
