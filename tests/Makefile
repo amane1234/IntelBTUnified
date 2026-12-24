@@ -71,3 +71,4 @@ clean:
 	rm -rf build
 
 .PHONY: all test clean
+.DELETE_ON_ERROR:

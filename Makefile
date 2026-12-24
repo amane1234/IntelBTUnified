@@ -26,7 +26,7 @@ CC         := xcrun clang
 CXX        := xcrun clang++
 MINOS      := 12.0
 
-ifdef DEBUG
+ifneq ($(filter-out 0,$(DEBUG)),)
 OPT := -O0 -g -DDEBUG=1
 else
 OPT := -Os -DNDEBUG
@@ -55,6 +55,8 @@ OBJS     += $(BUILD)/obj/ibt_core.o
 endif
 
 .PHONY: all deps clean dist FORCE
+# A generator or a check that fails half way must not leave a file that the next make takes for good
+.DELETE_ON_ERROR:
 all: $(KEXT)
 
 # Las opciones de la ultima compilacion: el fichero solo cambia cuando cambian ellas, y entonces se rehace todo lo

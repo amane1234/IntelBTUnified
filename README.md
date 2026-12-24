@@ -200,6 +200,10 @@ make RUST=0                        # without Rust: the original C++ parsers inst
 make -C tests                      # host tests: Rust parsers against the C++, driver against a simulated controller, plugin hooks
 ```
 
+**Check the name before leaving firmwares out:** it depends on the computer as well as on the card, and without its file the controller
+stays without firmware. An AX201 uses `ibt-19-*` as USB `8087:0026` (up to 11th generation Intel CPUs) and `ibt-*-4150` with newer chipsets;
+a 9560, `ibt-17-*` and `ibt-*-2120`. With every firmware in the kext, `fw_name` (step 5 of the installation) tells which one yours is. The part after the first dash is the CNVi (in the CPU's chipset), the last one the card.
+
 To include only some firmwares, `FW` takes space-separated glob patterns (`make FW="ibt-XXXX-YYYY*"`; `ls fw/` lists the files,
 the `ibt-XXXX-YYYY` name comes from the log: `Found device firmware …`).
 
@@ -245,15 +249,13 @@ the `ibt-XXXX-YYYY` name comes from the log: `Found device firmware …`).
     patch is deactivated instead of activated. 8260/8265: they boot from the address in the firmware file instead of 0.
   - `fw_name` was always `(already running)` on the chips with the legacy version format (9260, AX200, AX201…), and could name a file
     that is not in the kext.
-  - `bluetoothd` could hang for good: evicting a patched page waits, without a limit, for whoever is loading it, so two threads loading
-    two patched pages of the same 64 KB chunk waited for each other. A pagein now announces its range and leaves alone the pages that
-    another one is loading (`tests/plugin_test.cpp` reproduces it with threads).
   - The random BLE address no longer replaces one that `bluetoothd` has set since the last reset: the controller then used another
     address than the one `bluetoothd` puts in the LE pairing.
   - USB stalls were never cleared: the driver compared with the code of the old IOUSBFamily, not with IOUSBHostFamily's. After any
     failed transfer the endpoint is now cleared and the read tried again.
   - The bootloader's answers on the bulk endpoint are matched to their fragment, and its result of the download is also taken from
     there (Linux accepts it on both endpoints). Empty transfers are skipped instead of failing the command.
+  - An interface of the previous USB configuration, still on its way out, could be taken for the new one.
   - A refused Read Version counted as a working controller. 7265/3165/3168: an unrelated Command Complete deactivated the patch.
   - USB: a read that timed out was aborted without waiting, so it could still write into the buffer of the next one or complete on a
     freed object; failed transfers with data counted as events; the interface is retained and must be number 0 (HCI).

@@ -76,8 +76,9 @@ static const IbtDevice kIbtDevices[] = {{0x0026, 2}};
 IbtHostDefaults ibtHostDefaults;
 bool ibtHostDefaultsReady;
 
-// the file cache: a page is busy while somebody loads it, and ubc_msync waits for it without a limit, as XNU does
-// (memory_object_lock_page(): MEMORY_OBJECT_LOCK_RESULT_MUST_BLOCK, vm_page_sleep(THREAD_UNINT))
+// the file cache, as XNU has it: ubc_msync waits without a limit for a busy page (memory_object_lock_page():
+// MEMORY_OBJECT_LOCK_RESULT_MUST_BLOCK), and a page is busy from the UPL inside vnode_pagein until it has been read, not
+// before: vm_fault_page() frees the page of the fault before it calls the pager
 static constexpr size_t PAGE_SIZE = 4096;
 typedef void *vnode_t;
 typedef void *upl_t;
@@ -169,7 +170,6 @@ static std::mutex g_cache;
 static std::condition_variable g_cacheChanged;
 static std::set<off_t> g_busy, g_resident;
 static bool g_stuck = false;
-static std::function<void()> g_beforeWait;
 static constexpr auto kStuck = std::chrono::seconds(2);
 
 static errno_t fakeMsync(vnode_t, off_t from, off_t, off_t *, int) {
@@ -179,16 +179,22 @@ static errno_t fakeMsync(vnode_t, off_t from, off_t, off_t *, int) {
     return 0;
 }
 static uint32_t fakeVid(vnode_t) { return 7; }
-static int realPagein(vnode_t, upl_t, upl_offset_t, vm_object_offset_t, upl_size_t, int, int *) { return 0; }
+static int realPagein(vnode_t, upl_t, upl_offset_t, vm_object_offset_t page, upl_size_t, int, int *) {
+    {
+        std::unique_lock<std::mutex> l(g_cache);
+        g_cacheChanged.wait(l, [&] { return !g_busy.count((off_t)page); });
+        g_busy.insert((off_t)page);
+    }
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+    { std::lock_guard<std::mutex> l(g_cache); g_busy.erase((off_t)page); g_resident.insert((off_t)page); }
+    g_cacheChanged.notify_all();
+    return 0;
+}
 
-// a page fault: the page is busy from before the pagein until it has been read
 static void fault(vnode_t vp, off_t page, std::function<void()> ready) {
-    { std::lock_guard<std::mutex> l(g_cache); g_busy.insert(page); }
     ready();
     int err = 0;
     patched_vnode_pagein(vp, nullptr, 0, (vm_object_offset_t)page, PAGE_SIZE, 0, &err);
-    { std::lock_guard<std::mutex> l(g_cache); g_busy.erase(page); g_resident.insert(page); }
-    g_cacheChanged.notify_all();
 }
 
 static void pageins() {
@@ -217,9 +223,9 @@ static void pageins() {
     // loading a patched page evicts the other one of its chunk
     g_resident.insert(p2);
     fault(vp, p1, now);
-    CHECK(!g_resident.count(p2) && g_resident.count(p1) && pageinsInFlight == nullptr);
+    CHECK(!g_resident.count(p2) && g_resident.count(p1));
 
-    // both at once, each busy before the other one looks at it: nobody may wait for ever
+    // all at once: nobody may wait for ever
     for (int i = 0; i < 50 && !g_stuck; i++) {
         std::mutex m;
         std::condition_variable cv;
@@ -232,7 +238,7 @@ static void pageins() {
         std::thread a(fault, vp, p1, together), b(fault, vp, p2, together), c(fault, vp, neighbour, together);
         a.join(); b.join(); c.join();
     }
-    CHECK(!g_stuck && pageinsInFlight == nullptr && g_busy.empty());
+    CHECK(!g_stuck && g_busy.empty());
 
     // more pages than the table holds
     for (off_t p = 0; p < (off_t)(3 * kMaxPatchedPages); p++) rememberPatchedPage(vp, 7, p * PAGE_SIZE, bytes.data(), bytes.data());

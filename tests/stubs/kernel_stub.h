@@ -263,6 +263,8 @@ public:
     StandardUSB::InterfaceDescriptor desc;
     StandardUSB::ConfigurationDescriptor config;
     IOService *owner;
+    bool inactive;
+    bool isInactive() { return inactive; }
     bool open(IOService *c) { owner = c; return true; }
     bool isOpen(IOService *c) { return owner == c; }
     void close(IOService *) { owner = nullptr; }
@@ -282,6 +284,12 @@ public:
     const StandardUSB::DeviceDescriptor *getDeviceDescriptor() { return &desc; }
     const StandardUSB::ConfigurationDescriptor *getConfigurationDescriptor(uint8_t) { return &config; }
     IOReturn setConfiguration(uint8_t) { return kIOReturnSuccess; }
-    OSIterator *getChildIterator(int) { auto i = new OSIterator; i->items = &children; return i; }
+    int settling;   // the calls to getChildIterator() until the interfaces of the new configuration are there
+    std::vector<OSObject *> oldChildren;
+    OSIterator *getChildIterator(int) {
+        if (settling > 0) { settling--; auto o = new OSIterator; o->items = &oldChildren; return o; }
+        auto i = new OSIterator; i->items = &children;
+        return i;
+    }
     const char *stringFromReturn(IOReturn) { return "IOReturn"; }
 };

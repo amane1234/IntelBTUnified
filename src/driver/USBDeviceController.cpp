@@ -53,30 +53,37 @@ bool USBDeviceController::
 findInterface()
 {
     XYLog("%s\n", __PRETTY_FUNCTION__);
-    OSIterator* iterator = m_pDevice->getChildIterator(gIOServicePlane);
-    OSObject* candidate = NULL;
-    if (iterator == NULL) {
-        XYLog("can not create child iterator\n");
-        return false;
-    }
-    while((candidate = iterator->getNextObject()) != NULL) {
-        IOUSBHostInterface* interfaceCandidate = OSDynamicCast(IOUSBHostInterface, candidate);
-        if(interfaceCandidate != NULL) {
-            /* The HCI endpoints (interrupt, bulk) are on interface 0; the others carry SCO audio. The order of the
-             * children is not guaranteed. */
-            const StandardUSB::InterfaceDescriptor *desc = interfaceCandidate->getInterfaceDescriptor();
-            if (desc == NULL || desc->bInterfaceNumber != 0) {
-                continue;
-            }
-            XYLog("Found interface!!!\n");
-            /* The iterator holds the only reference this method had */
-            interfaceCandidate->retain();
-            m_pInterface = interfaceCandidate;
-            break;
+    /* Setting the configuration terminates the interfaces of the previous one, which can still be among the children
+     * for a moment, and the iterator stops when the children change: try again for up to a second. */
+    for (int tries = 0; tries < 20 && m_pInterface == NULL; tries++) {
+        if (tries > 0)
+            IOSleep(50);
+        OSIterator* iterator = m_pDevice->getChildIterator(gIOServicePlane);
+        OSObject* candidate = NULL;
+        if (iterator == NULL) {
+            XYLog("can not create child iterator\n");
+            return false;
         }
+        while((candidate = iterator->getNextObject()) != NULL) {
+            IOUSBHostInterface* interfaceCandidate = OSDynamicCast(IOUSBHostInterface, candidate);
+            if(interfaceCandidate != NULL && !interfaceCandidate->isInactive()) {
+                /* The HCI endpoints (interrupt, bulk) are on interface 0; the others carry SCO audio. The order of the
+                 * children is not guaranteed. */
+                const StandardUSB::InterfaceDescriptor *desc = interfaceCandidate->getInterfaceDescriptor();
+                if (desc == NULL || desc->bInterfaceNumber != 0) {
+                    continue;
+                }
+                XYLog("Found interface!!!\n");
+                /* The iterator holds the only reference this method had */
+                interfaceCandidate->retain();
+                m_pInterface = interfaceCandidate;
+                break;
+            }
+        }
+        OSSafeReleaseNULL(iterator);
     }
-    OSSafeReleaseNULL(iterator);
     if (m_pInterface == NULL) {
+        XYLog("HCI interface not found\n");
         return false;
     }
     if (!m_pInterface->open(m_pClient)) {

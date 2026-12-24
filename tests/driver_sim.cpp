@@ -201,6 +201,7 @@ struct FakeChip : ChipPort {
     }
 };
 
+static int g_settling = 0;
 struct Result { bool ok; std::string name; uint64_t ms; };
 
 static Result run(FakeChip &chip, BtIntel *bt, bool audioFirst = false, bool hostDefaults = false) {
@@ -212,6 +213,11 @@ static Result run(FakeChip &chip, BtIntel *bt, bool audioFirst = false, bool hos
     audio->desc.eps = {{0x03, 1}, {0x83, 1}};
     dev.children = {hci, audio};
     if (audioFirst) std::swap(dev.children[0], dev.children[1]);
+    auto old = new IOUSBHostInterface;      // of the previous configuration
+    old->inactive = true;
+    dev.oldChildren = {old};
+    dev.settling = g_settling;
+    dev.children.insert(dev.children.begin(), old);
     g_chip = &chip;
     g_lateCompletions = 0;
     uint64_t start = g_now;
@@ -227,6 +233,8 @@ static Result run(FakeChip &chip, BtIntel *bt, bool audioFirst = false, bool hos
     bt->release();
     CHECK(g_lateCompletions == 0);
     CHECK(!hci->isOpen(&client));
+    CHECK(!old->isOpen(&client));
+    old->release();
     hci->release();
     audio->release();
     return r;
@@ -391,6 +399,17 @@ int main() {
         CHECK(!c.mfgExits.empty() && c.mfgExits[0] == (wrong ? 1 : 2));
         CHECK(wrong ? c.scriptPos < c.script.size() : c.scriptPos == c.script.size());
         CHECK(r.name == (wrong ? "" : "ibt-hw-37.8.10-fw-1.10.3.11.e.bseq"));
+    }
+    {
+        g_case = "interfaces of the previous configuration";
+        g_settling = 3;
+        FakeChip c = ax210();
+        CHECK(run(c, new IntelBluetoothOpsGen3).ok);
+        g_settling = 1000;
+        FakeChip d = ax210();
+        Result r = run(d, new IntelBluetoothOpsGen3);
+        CHECK(!r.ok && r.ms < 2000 && d.commands.empty());
+        g_settling = 0;
     }
     // ---- USB errors and events in other places than usual
     for (int at : {0, 1, 5}) {
