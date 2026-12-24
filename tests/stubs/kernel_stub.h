@@ -1,6 +1,7 @@
 // The parts of the kernel and of IOUSBHostFamily that src/driver uses, for driver_sim.cpp. Time is simulated: it
 // only advances while something waits. The USB classes hand everything to the simulated controller (FakeChip).
 #pragma once
+#include <algorithm>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -20,7 +21,7 @@ typedef uint32_t IOOptionBits;
 typedef uint64_t AbsoluteTime;
 enum : IOReturn {
     kIOReturnSuccess = 0, kIOReturnError = 0x2bc, kIOReturnNoMemory, kIOReturnTimeout, kIOReturnNotReady,
-    kIOReturnInvalid, kIOReturnNotResponding, kIOReturnAborted, kIOUSBPipeStalled, kIOReturnUnderrun
+    kIOReturnInvalid, kIOReturnNotResponding, kIOReturnAborted, kIOUSBPipeStalled, kUSBHostReturnPipeStalled, kIOReturnUnderrun
 };
 #define OSSwapHostToLittleInt16(x) ((uint16_t)(x))
 #define OSSwapHostToLittleInt32(x) ((uint32_t)(x))
@@ -199,27 +200,33 @@ class IOUSBHostPipe;
 extern IOUSBHostPipe *g_pendingPipe;
 class IOUSBHostPipe : public IOUSBHostIOSource {
     bool pending;
+    bool halted;    // after a failed transfer, until clearStall()
     IOMemoryDescriptor *buffer;
     IOUSBHostCompletion completion;
 public:
     uint8_t address;
     IOReturn io(IOMemoryDescriptor *d, uint32_t len, uint32_t &actual, uint32_t) {
         if (!(address & 0x80)) { g_chip->bulkOut(d->p, len); actual = len; return kIOReturnSuccess; }
+        if (halted) return kUSBHostReturnPipeStalled;
         std::vector<uint8_t> ev;
         IOReturn status = kIOReturnSuccess;
         if (!g_chip->read(false, ev, status)) return kIOReturnTimeout;
-        memcpy(d->p, ev.data(), actual = (uint32_t)ev.size());
+        std::copy(ev.begin(), ev.end(), d->p);
+        actual = (uint32_t)ev.size();
+        halted = status != kIOReturnSuccess;
         return status;
     }
     IOReturn io(IOMemoryDescriptor *d, uint32_t, IOUSBHostCompletion *c, uint32_t) {
         if (pending) abort_("transfer started while another one is pending");
+        if (halted) return kUSBHostReturnPipeStalled;
         std::vector<uint8_t> ev;
         IOReturn status = kIOReturnSuccess;
         if (!g_chip->read(true, ev, status)) {
             pending = true; buffer = d; completion = *c; g_pendingPipe = this;
             return kIOReturnSuccess;
         }
-        memcpy(d->p, ev.data(), ev.size());
+        std::copy(ev.begin(), ev.end(), d->p);
+        halted = status != kIOReturnSuccess;
         c->action(c->owner, c->parameter, status, (uint32_t)ev.size());
         return kIOReturnSuccess;
     }
@@ -235,11 +242,12 @@ public:
         if (!g_chip->read(true, ev, status)) return false;
         pending = false;
         g_pendingPipe = nullptr;
-        memcpy(buffer->p, ev.data(), ev.size());
+        std::copy(ev.begin(), ev.end(), buffer->p);
+        halted = status != kIOReturnSuccess;
         completion.action(completion.owner, completion.parameter, status, (uint32_t)ev.size());
         return true;
     }
-    IOReturn clearStall(bool) { return kIOReturnSuccess; }
+    IOReturn clearStall(bool) { halted = false; return kIOReturnSuccess; }
     static void abort_(const char *why) { fprintf(stderr, "%s\n", why); ::abort(); }
 };
 

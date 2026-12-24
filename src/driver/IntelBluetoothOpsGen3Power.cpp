@@ -159,7 +159,7 @@ setPpag(IntelVersionTLV *ver)
 {
     uint8_t buf[CMD_BUF_MAX_SIZE];
     HciCommandHdr *cmd = (HciCommandHdr *)buf;
-    uint32_t domain, mode;
+    uint32_t domain = 0, mode = 0;
     
     /* PPAG is not supported if CRF is HrP2, Jfp2, JfP1 */
     switch (INTEL_CNVX_TOP_TYPE(ver->cnvr_top)) {

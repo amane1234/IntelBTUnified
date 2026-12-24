@@ -72,6 +72,11 @@ struct FakeChip : ChipPort {
     bool hostReads = false;     // answers the reads of readHostDefaults()
     uint8_t leFeatures1 = 0x09; // 2M and Coded PHY
     uint16_t refuseOpcode = 0;
+    int stallInterrupt = -1, stallBulk = -1;    // the read that ends in a stall instead of an event
+    bool emptyTransfers = false;                // an empty transfer after every event
+    enum { ResultInterrupt, ResultBulkBefore, ResultBulkAfter } resultOn = ResultInterrupt;
+    bool bulkStrays = false;                    // an unrelated event before every answer of the bulk endpoint
+    int interruptReads = 0, bulkReads = 0;
     bool wrongPatchAnswer = false, flood = false, failTransfer = false, silent = false;
 
     // what happened
@@ -87,6 +92,7 @@ struct FakeChip : ChipPort {
     void event(Bytes e) {
         for (int i = 0; i < strays; i++) intr.push_back(i % 2 ? Bytes{0xff, 2, 0x55, 1} : Bytes{0x0e, 4, 1, 0x34, 0x12, 0});
         intr.push_back(e);
+        if (emptyTransfers) intr.push_back({});
     }
     static Bytes complete(uint16_t op, Bytes params) {
         Bytes e {0x0e, (uint8_t)(3 + params.size()), 1, (uint8_t)op, (uint8_t)(op >> 8)};
@@ -170,9 +176,13 @@ struct FakeChip : ChipPort {
         if (n != 3u + c[2] || (c[0] | c[1] << 8) != 0xfc09 || c[3] > 3) { fprintf(stderr, "bad secure send\n"); abort(); }
         bool refuse = fragments++ == refuseFragment;
         got[c[3]].insert(got[c[3]].end(), c + 4, c + n);
+        bool last = c[3] == 1 && got[1].size() == image.size() - payload;
+        const Bytes result {0xff, 5, 0x06, downloadResult, 0x09, 0xfc, 0};
+        if (bulkStrays) bulk.push_back({0xff, 2, 0x55, 1});
+        if (last && resultOn == ResultBulkBefore) bulk.push_back(result);
         bulk.push_back(complete(0xfc09, {(uint8_t)(refuse ? 0x12 : 0)}));
-        if (c[3] == 1 && got[1].size() == image.size() - payload)
-            event({0xff, 5, 0x06, downloadResult, 0x09, 0xfc, 0});
+        if (last && resultOn == ResultBulkAfter) bulk.push_back(result);
+        if (last && resultOn == ResultInterrupt) event(result);
     }
     uint64_t nextEventAt() override { return intr.empty() ? 0 : bootAt; }
     bool read(bool interrupt, Bytes &e, IOReturn &status) override {
@@ -181,6 +191,8 @@ struct FakeChip : ChipPort {
         if (interrupt && flood) { g_now += 100 * 1000000ull; e = {0xff, 2, 0x55, 1}; return true; }
         auto &q = interrupt ? intr : bulk;
         if (q.empty()) return false;
+        int &reads = interrupt ? interruptReads : bulkReads;
+        if (reads++ == (interrupt ? stallInterrupt : stallBulk)) { e.clear(); status = kUSBHostReturnPipeStalled; return true; }
         // the bootup notification comes when the firmware is up
         if (interrupt && g_now < bootAt) return false;
         e = q.front();
@@ -379,6 +391,52 @@ int main() {
         CHECK(!c.mfgExits.empty() && c.mfgExits[0] == (wrong ? 1 : 2));
         CHECK(wrong ? c.scriptPos < c.script.size() : c.scriptPos == c.script.size());
         CHECK(r.name == (wrong ? "" : "ibt-hw-37.8.10-fw-1.10.3.11.e.bseq"));
+    }
+    // ---- USB errors and events in other places than usual
+    for (int at : {0, 1, 5}) {
+        g_case = "stalled interrupt endpoint";
+        FakeChip c = ax210();
+        c.stallInterrupt = at;
+        CHECK(run(c, new IntelBluetoothOpsGen3).ok && c.bootloaderResets == 0);
+        g_case = "stalled bulk endpoint";
+        FakeChip d = ax210();
+        d.stallBulk = at;
+        CHECK(run(d, new IntelBluetoothOpsGen3).ok && d.bootloaderResets == 0);
+    }
+    {
+        g_case = "empty transfers between the events";
+        FakeChip c = ax210();
+        c.emptyTransfers = true;
+        CHECK(run(c, new IntelBluetoothOpsGen3).ok);
+        g_case = "unrelated events on the bulk endpoint";
+        FakeChip d = ax210();
+        d.bulkStrays = true;
+        d.refuseFragment = 5;
+        CHECK(!run(d, new IntelBluetoothOpsGen3).ok && d.fragments == 6);
+        FakeChip e = ax210();
+        e.bulkStrays = true;
+        CHECK(run(e, new IntelBluetoothOpsGen3).ok && e.bulk.empty());
+    }
+    for (auto on : {FakeChip::ResultBulkBefore, FakeChip::ResultBulkAfter})
+        for (uint8_t result : {0, 1}) {
+            g_case = "result of the download on the bulk endpoint";
+            FakeChip c = ax210();
+            c.resultOn = on;
+            c.downloadResult = result;
+            CHECK(run(c, new IntelBluetoothOpsGen3).ok == (result == 0) && c.bootloaderResets == result);
+        }
+    {
+        g_case = "refused Read Version";
+        FakeChip c = ax210();
+        c.refuseOpcode = 0xfc05;
+        CHECK(!run(c, new IntelBluetoothOpsGen3).ok);
+        g_case = "7265 with unrelated events before every answer";
+        FakeChip d;
+        d.gen1 = true;
+        d.version = {0x37, 0x08, 0x10, 0x01, 0x10, 0x03, 0x11, 0x0e, 0};
+        d.script = file("ibt-hw-37.8.10-fw-1.10.3.11.e.bseq");
+        d.strays = 1;
+        CHECK(run(d, new IntelBluetoothOpsGen1).ok && d.scriptPos == d.script.size() && !d.mfgExits.empty() && d.mfgExits[0] == 2);
     }
     // ---- what Linux configures after booting the firmware
     const int ddcFile = ddcEntries("ibt-0041-0041.ddc");

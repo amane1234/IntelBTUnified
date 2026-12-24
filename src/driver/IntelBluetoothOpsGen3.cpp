@@ -30,8 +30,14 @@ readVersionTyP(void *version)
         return 0;
     }
     
-    if (actLen - 5 <= 0 || actLen - 5 > CMD_BUF_MAX_SIZE) {
+    if (actLen <= 5 || actLen - 5 > CMD_BUF_MAX_SIZE) {
         XYLog("Intel version size invalid (act: %d)\n", actLen);
+        return 0;
+    }
+    
+    /* The answer of a refused command has nothing else, and was taken for a version without fields */
+    if (resp->data[0]) {
+        XYLog("Intel Read Version command failed (%02x)\n", resp->data[0]);
         return 0;
     }
     
@@ -666,8 +672,8 @@ readVersionTLV(IntelVersionTLV *version)
         return false;
     }
     
-    if (actLen < 5) {
-        XYLog("Invalid size %d\n", actLen);
+    if (actLen <= 5 || resp->data[0]) {
+        XYLog("Intel Read Version command failed (%02x, %d bytes)\n", resp->data[0], actLen);
         return false;
     }
     

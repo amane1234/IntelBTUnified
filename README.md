@@ -197,7 +197,7 @@ make DEBUG=1                       # with DBGLOG
 make dist                          # builds dist/IntelBTUnified-<version>.zip
 make GEN2_LINUX=1                  # linux-firmware's firmware for 9260/9560/AX200/AX201 too
 make RUST=0                        # without Rust: the original C++ parsers instead of IntelBTCoreRust
-make -C tests                      # host tests: Rust parsers against the C++, driver against a simulated controller
+make -C tests                      # host tests: Rust parsers against the C++, driver against a simulated controller, plugin hooks
 ```
 
 To include only some firmwares, `FW` takes space-separated glob patterns (`make FW="ibt-XXXX-YYYY*"`; `ls fw/` lists the files,
@@ -245,6 +245,16 @@ the `ibt-XXXX-YYYY` name comes from the log: `Found device firmware …`).
     patch is deactivated instead of activated. 8260/8265: they boot from the address in the firmware file instead of 0.
   - `fw_name` was always `(already running)` on the chips with the legacy version format (9260, AX200, AX201…), and could name a file
     that is not in the kext.
+  - `bluetoothd` could hang for good: evicting a patched page waits, without a limit, for whoever is loading it, so two threads loading
+    two patched pages of the same 64 KB chunk waited for each other. A pagein now announces its range and leaves alone the pages that
+    another one is loading (`tests/plugin_test.cpp` reproduces it with threads).
+  - The random BLE address no longer replaces one that `bluetoothd` has set since the last reset: the controller then used another
+    address than the one `bluetoothd` puts in the LE pairing.
+  - USB stalls were never cleared: the driver compared with the code of the old IOUSBFamily, not with IOUSBHostFamily's. After any
+    failed transfer the endpoint is now cleared and the read tried again.
+  - The bootloader's answers on the bulk endpoint are matched to their fragment, and its result of the download is also taken from
+    there (Linux accepts it on both endpoints). Empty transfers are skipped instead of failing the command.
+  - A refused Read Version counted as a working controller. 7265/3165/3168: an unrelated Command Complete deactivated the patch.
   - USB: a read that timed out was aborted without waiting, so it could still write into the buffer of the next one or complete on a
     freed object; failed transfers with data counted as events; the interface is retained and must be number 0 (HCI).
   - The random-address hook also accepts HCI requests with `bRequest` 0xE0, and `ibtp: routed …` is only logged when the hook is in place.
@@ -260,7 +270,7 @@ fw-gen2-linux/          linux-firmware's versions for 9260/9560/AX200/AX201 (mak
 docs/                   LINUX_DEFAULTS.md: what Linux does by default and what is ported
 scripts/                generators for Devices.h, Info.plist, FwBinary.cpp and kmod_info
 IntelBTCoreRust/        Rust parsers of controller data and firmware files (linked into the kext)
-tests/                  host tests: IntelBTCoreRust against the C++ it replaced, the driver against a simulated controller
+tests/                  host tests: IntelBTCoreRust against the C++ it replaced, the driver against a simulated controller, the plugin's hooks
 Makefile                build with clang + MacKernelSDK + Lilu headers
 ```
 

@@ -51,7 +51,7 @@ static mach_vm_address_t oldHostDeviceRequest {};
 // El original usaba una direccion constante igual para todo el mundo. Ahora se genera
 // una por arranque. Una direccion estatica aleatoria BLE exige los dos bits altos a 1.
 static uint8_t randomAddrCmd[HCI_CMD_HDR_SIZE + 6];
-// 1 = ya enviada tras el ultimo HCI_Reset. Se toca desde un hook que puede ejecutarse en paralelo.
+// 1 = el controlador ya tiene una direccion desde el ultimo HCI_Reset, la nuestra o una de bluetoothd. Se toca desde un hook que puede ejecutarse en paralelo.
 static int randomAddrSent = 0;
 
 static void makeRandomAddressCommand() {
@@ -215,6 +215,10 @@ static IOReturn newHostDeviceRequest(void *that, IOService *provider, StandardUS
             if (hdr->opcode == HCI_OP_RESET) {
                 // Tras un reset hay que volver a enviar la direccion.
                 __atomic_store_n(&randomAddrSent, 0, __ATOMIC_SEQ_CST);
+            } else if (hdr->opcode == HCI_OP_LE_SET_RANDOM_ADDR) {
+                // bluetoothd ha elegido la suya: sustituirla haria que el controlador usara otra que la que bluetoothd
+                // cree (la direccion entra en el calculo del emparejamiento LE).
+                __atomic_store_n(&randomAddrSent, 1, __ATOMIC_SEQ_CST);
             } else if (hdr->opcode == HCI_OP_LE_SET_SCAN_PARAM) {
                 if (__atomic_exchange_n(&randomAddrSent, 1, __ATOMIC_SEQ_CST) == 0)
                     sendRandomAddress(that, provider, timeout);
@@ -469,6 +473,13 @@ static IOLock *patchedPagesLock = nullptr;  // nullptr = tabla inactiva
 static uint8_t *patchedPagesBlock = nullptr;
 static constexpr size_t kPatchedPagesBlockSize = kMaxPatchedPages * 2 * PAGE_SIZE + PAGE_SIZE;
 static uint8_t *scratchPage = nullptr;      // ultimo PAGE_SIZE del bloque, compartido (se usa con el lock)
+// Los pagein en curso de los archivos parcheados, enlazados desde la pila de cada hilo (con patchedPagesLock).
+struct PageinRange {
+    vnode_t vp;
+    off_t start, end;
+    PageinRange *next;
+};
+static PageinRange *pageinsInFlight = nullptr;
 static bool evictEnabled = false;
 static bool revalidateEnabled = false;
 static bool evictionLogged = false;
@@ -542,15 +553,31 @@ static bool rememberPatchedPage(vnode_t vp, uint32_t vid, off_t offset, const ui
 
 // Llamado al principio de cada vnode_pagein del sistema: tiene que ser barato cuando el vnode no es
 // uno de los parcheados (solo comparaciones de punteros, sin lock).
-static void evictPatchedNeighbours(vnode_t vp, off_t start, off_t size) {
+static bool hasPatchedPages(vnode_t vp) {
     size_t count = __atomic_load_n(&patchedPageCount, __ATOMIC_ACQUIRE);
-    bool known = false;
-    for (size_t i = 0; i < count && !known; i++)
-        known = __atomic_load_n(&patchedPages[i].vp, __ATOMIC_RELAXED) == vp;
-    if (!known)
-        return;
+    for (size_t i = 0; i < count; i++)
+        if (__atomic_load_n(&patchedPages[i].vp, __ATOMIC_RELAXED) == vp)
+            return true;
+    return false;
+}
 
-    off_t end = start + size;
+// Con patchedPagesLock cogido
+static bool beingPagedIn(vnode_t vp, off_t offset) {
+    for (const PageinRange *r = pageinsInFlight; r != nullptr; r = r->next)
+        if (r->vp == vp && offset >= r->start && offset < r->end)
+            return true;
+    return false;
+}
+
+// Registra range (que sigue en la lista hasta finishPagein) y desaloja las paginas parcheadas de sus bloques.
+//
+// ubc_msync espera, sin limite y sin poder interrumpirse, a que la pagina deje de estar ocupada, y una pagina que otro
+// hilo esta cargando lo esta hasta que acaba su pagein. Con dos paginas parcheadas en el mismo bloque, dos hilos que
+// las cargaran a la vez se esperarian el uno al otro para siempre. Por eso cada hilo anuncia su rango antes de esperar y
+// no desaloja lo que otro ya ha anunciado: esas paginas estan ausentes, no hay nada que desalojar.
+static void evictPatchedNeighbours(PageinRange &range) {
+    vnode_t vp = range.vp;
+    off_t start = range.start, end = range.end;
     off_t chunkStart = start & ~(kCompressionChunk - 1);
     off_t chunkEnd = (end + kCompressionChunk - 1) & ~(kCompressionChunk - 1);
     uint32_t vid = vnodeVid(vp);
@@ -559,12 +586,14 @@ static void evictPatchedNeighbours(vnode_t vp, off_t start, off_t size) {
 
     // ubc_msync nunca se llama con el lock cogido: se copian las victimas, se suelta y se desaloja.
     IOLockLock(patchedPagesLock);
+    range.next = pageinsInFlight;
+    pageinsInFlight = &range;
     for (size_t i = 0; i < patchedPageCount; i++) {
         auto &page = patchedPages[i];
         // Las paginas del propio rango estan ausentes (son las que se cargan) y alguna esta marcada
-        // como ocupada por este mismo fallo de pagina: no se tocan.
+        // como ocupada por este mismo fallo de pagina: no se tocan. Tampoco las de otro pagein en curso.
         if (page.vp == vp && page.vid == vid && page.offset >= chunkStart && page.offset < chunkEnd &&
-            (page.offset < start || page.offset >= end))
+            !beingPagedIn(vp, page.offset))
             victims[victimCount++] = page.offset;
     }
     IOLockUnlock(patchedPagesLock);
@@ -574,18 +603,32 @@ static void evictPatchedNeighbours(vnode_t vp, off_t start, off_t size) {
         __atomic_fetch_add(&evictionCount, 1, __ATOMIC_RELAXED);
         if (!__atomic_exchange_n(&evictionLogged, true, __ATOMIC_RELAXED))
             SYSLOG(MODULE_BTLFX, "evicting patched page 0x%llx before pagein 0x%llx+0x%llx (err %d); further evictions are not logged",
-                   (unsigned long long)victims[i], (unsigned long long)start, (unsigned long long)size, err);
+                   (unsigned long long)victims[i], (unsigned long long)start, (unsigned long long)(end - start), err);
         DBGLOG(MODULE_BTLFX, "evicted patched page 0x%llx before pagein 0x%llx+0x%llx (err %d)",
-               (unsigned long long)victims[i], (unsigned long long)start, (unsigned long long)size, err);
+               (unsigned long long)victims[i], (unsigned long long)start, (unsigned long long)(end - start), err);
     }
     if (victimCount != 0 && publishCall != nullptr)
         thread_call_enter(publishCall);
 }
 
+static void finishPagein(PageinRange &range) {
+    IOLockLock(patchedPagesLock);
+    for (PageinRange **r = &pageinsInFlight; *r != nullptr; r = &(*r)->next)
+        if (*r == &range) {
+            *r = range.next;
+            break;
+        }
+    IOLockUnlock(patchedPagesLock);
+}
+
 static int patched_vnode_pagein(vnode_t vp, upl_t upl, upl_offset_t upl_offset, vm_object_offset_t f_offset, upl_size_t size, int flags, int *errorp) {
-    if (__atomic_load_n(&patchedPageCount, __ATOMIC_RELAXED) != 0)
-        evictPatchedNeighbours(vp, (off_t)f_offset, (off_t)size);
-    return FunctionCast(patched_vnode_pagein, orig_vnode_pagein)(vp, upl, upl_offset, f_offset, size, flags, errorp);
+    if (!hasPatchedPages(vp))
+        return FunctionCast(patched_vnode_pagein, orig_vnode_pagein)(vp, upl, upl_offset, f_offset, size, flags, errorp);
+    PageinRange range {vp, (off_t)f_offset, (off_t)f_offset + (off_t)size, nullptr};
+    evictPatchedNeighbours(range);
+    int ret = FunctionCast(patched_vnode_pagein, orig_vnode_pagein)(vp, upl, upl_offset, f_offset, size, flags, errorp);
+    finishPagein(range);
+    return ret;
 }
 
 // Escribe una pagina de la cache del archivo igual que KernelPatcher::findAndReplace (sin la proteccion de

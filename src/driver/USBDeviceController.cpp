@@ -16,6 +16,12 @@ OSDefineMetaClassAndStructors(USBDeviceController, OSObject)
 
 #define kReadBufferSize 4096
 
+/* IOUSBHostFamily reports a stall with its own code; kIOUSBPipeStalled is the one of the old IOUSBFamily */
+static inline bool isStall(IOReturn ret)
+{
+    return ret == kUSBHostReturnPipeStalled || ret == kIOUSBPipeStalled;
+}
+
 bool USBDeviceController::
 init(IOService *client, IOUSBHostDevice *dev)
 {
@@ -206,7 +212,7 @@ bulkPipeRead(void *buf, uint32_t buf_size, uint32_t *size, uint32_t timeout)
 {
     uint32_t actualLength = 0;
     IOReturn ret = m_pBulkReadPipe->io(mReadBuffer, (uint32_t)mReadBuffer->getLength(), actualLength, timeout);
-    if (ret == kIOUSBPipeStalled) {
+    if (isStall(ret)) {
         m_pBulkReadPipe->clearStall(true);
         ret = m_pBulkReadPipe->io(mReadBuffer, (uint32_t)mReadBuffer->getLength(), actualLength, timeout);
     }
@@ -236,8 +242,6 @@ interruptHandler(void *owner, void *parameter, IOReturn status, uint32_t bytesTr
     switch (status) {
         case kIOReturnSuccess:
             break;
-        case kIOReturnNotResponding:
-            controller->m_pInterruptReadPipe->clearStall(false);
         default:
             XYLog("%s status: %s (%d) len: %d\n", __FUNCTION__, controller->stringFromReturn(status), status, bytesTransferred);
             break;
@@ -274,7 +278,7 @@ interruptPipeRead(void *buf, uint32_t buf_size, uint32_t *size, uint32_t timeout
     comple.parameter = (void *)(uintptr_t)seq;
     
     IOReturn ret = m_pInterruptReadPipe->io(mReadBuffer, (uint32_t)mReadBuffer->getLength(), &comple, 0);
-    if (ret == kIOUSBPipeStalled) {
+    if (isStall(ret)) {
         m_pInterruptReadPipe->clearStall(true);
         ret = m_pInterruptReadPipe->io(mReadBuffer, (uint32_t)mReadBuffer->getLength(), &comple, 0);
     }
@@ -299,13 +303,14 @@ interruptPipeRead(void *buf, uint32_t buf_size, uint32_t *size, uint32_t timeout
         // A transfer that failed half way has data too: it is not an event.
         if (resp.status != kIOReturnSuccess) {
             IOLockUnlock(_hciLock);
+            /* Any error but a timeout halts the endpoint, and every later read fails until it is cleared (here, not in
+             * the completion: it aborts the pending transfers and sends a request). A device that does not respond
+             * would not answer the request either. */
+            if (resp.status != kIOReturnAborted)
+                m_pInterruptReadPipe->clearStall(resp.status != kIOReturnNotResponding);
             return resp.status;
         }
-        if (resp.dataLen <= 0) {
-            IOLockUnlock(_hciLock);
-            XYLog("%s invalid response size: %d\n", __FUNCTION__, resp.dataLen);
-            return kIOReturnError;
-        }
+        /* An empty transfer (the end of an event of whole packets) is not an error: the caller reads on. */
         if (buf && resp.dataLen > buf_size) {
             XYLog("%s buf size too small. buflen: %d act: %d\n", __FUNCTION__, buf_size, resp.dataLen);
         }

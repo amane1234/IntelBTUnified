@@ -192,6 +192,9 @@ protected:
     
 protected:
     USBDeviceController *m_pUSBDeviceController;
+    /* The INTEL_EV_SECURE_SEND event, when it came through the bulk endpoint (length 0: it has not) */
+    uint8_t m_downloadEvent[8];
+    uint32_t m_downloadEventLen;
     /* The legacy bootloader variants don't seem to support the LE Coded PHY although they announce it */
     bool m_codedPhyBroken;
 };

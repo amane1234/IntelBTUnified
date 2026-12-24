@@ -58,6 +58,7 @@ waitForEvent(EventMatch match, uint16_t arg, void *event, uint32_t eventBufSize,
 {
     uint64_t now, deadline, left;
     uint32_t len = 0;
+    int errors = 0;
     
     /* One deadline for all the reads: a controller that keeps sending other events must not extend it. */
     clock_interval_to_deadline(timeout, kMillisecondScale, &deadline);
@@ -67,8 +68,14 @@ waitForEvent(EventMatch match, uint16_t arg, void *event, uint32_t eventBufSize,
             return kIOReturnTimeout;
         absolutetime_to_nanoseconds(deadline - now, &left);
         IOReturn ret = m_pUSBDeviceController->interruptPipeRead(event, eventBufSize, &len, (uint32_t)(left / 1000000) + 1);
-        if (ret != kIOReturnSuccess)
-            return ret;
+        if (ret != kIOReturnSuccess) {
+            /* A failed transfer has been cleared and the event can still come: go on, unless it keeps failing */
+            if (ret == kIOReturnTimeout || ret == kIOReturnAborted || ++errors > 3)
+                return ret;
+            continue;
+        }
+        if (len == 0)
+            continue;
         if (match((const HciResponse *)event, len, arg)) {
             if (size)
                 *size = len;
@@ -117,11 +124,18 @@ waitForDownloadDone()
     uint8_t buf[CMD_BUF_MAX_SIZE];
     uint32_t actLen = 0;
     
-    /* The firmware loading should not take longer than 5 seconds and thus just timeout if that happens and fail
-     * the setup of this device. */
-    if (waitForVendorEvent(INTEL_EV_SECURE_SEND, buf, sizeof(buf), &actLen, 5000) != kIOReturnSuccess) {
-        XYLog("waiting for firmware download done timeout\n");
-        return false;
+    if (m_downloadEventLen) {
+        /* It came through the bulk endpoint, before the answer to the last fragment */
+        memcpy(buf, m_downloadEvent, m_downloadEventLen);
+        actLen = m_downloadEventLen;
+    } else if (waitForVendorEvent(INTEL_EV_SECURE_SEND, buf, sizeof(buf), &actLen, 5000) != kIOReturnSuccess) {
+        /* The firmware loading should not take longer than 5 seconds and thus just timeout if that happens and fail
+         * the setup of this device. A bootloader can send its events through the bulk endpoint too: look there first. */
+        if (m_pUSBDeviceController->bulkPipeRead(buf, sizeof(buf), &actLen, 100) != kIOReturnSuccess ||
+            !matchVendorEvent((const HciResponse *)buf, actLen, INTEL_EV_SECURE_SEND)) {
+            XYLog("waiting for firmware download done timeout\n");
+            return false;
+        }
     }
     if (actLen >= 7 && buf[3] != 0) {
         XYLog("Firmware rejected by the bootloader (result 0x%02x status 0x%02x)\n", buf[3], buf[6]);
@@ -170,7 +184,11 @@ intelSendHCISyncEvent(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, ui
         XYLog("%s sendHCIRequest failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
         return false;
     }
-    ret = waitForEvent(matchEventCode, syncEvent, event, eventBufSize, size, timeout);
+    /* A Command Complete has to be the one of this command, as any event of another command has the same code */
+    if (syncEvent == HCI_EV_CMD_COMPLETE)
+        ret = waitForEvent(matchCommandEnd, OSSwapLittleToHostInt16(cmd->opcode), event, eventBufSize, size, timeout);
+    else
+        ret = waitForEvent(matchEventCode, syncEvent, event, eventBufSize, size, timeout);
     if (ret != kIOReturnSuccess) {
         XYLog("%s event 0x%02x not received: %s %d\n", __FUNCTION__, syncEvent, m_pUSBDeviceController->stringFromReturn(ret), ret);
         return false;
@@ -183,15 +201,28 @@ intelBulkHCISync(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, uint32_
 {
 //    XYLog("%s cmd: 0x%02x len: %d\n", __FUNCTION__, cmd->opcode, cmd->len);
     IOReturn ret;
+    const uint8_t *raw = (const uint8_t *)event;
     if ((ret = m_pUSBDeviceController->bulkWrite(cmd, HCI_COMMAND_HDR_SIZE + cmd->len, timeout)) != kIOReturnSuccess) {
         XYLog("%s bulkWrite failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
         return false;
     }
-    if ((ret = m_pUSBDeviceController->bulkPipeRead(event, eventBufSize, size, timeout)) != kIOReturnSuccess) {
-        XYLog("%s bulkPipeRead failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
-        return false;
+    /* The answer is the Command Complete. The result of the whole download can come first, or an event that is not for
+     * this command: taking it for the answer would shift all the later ones. */
+    for (int events = 0; events < 8; events++) {
+        *size = 0;
+        if ((ret = m_pUSBDeviceController->bulkPipeRead(event, eventBufSize, size, timeout)) != kIOReturnSuccess) {
+            XYLog("%s bulkPipeRead failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
+            return false;
+        }
+        if (matchCommandEnd((const HciResponse *)event, *size, OSSwapLittleToHostInt16(cmd->opcode)))
+            return true;
+        if (matchVendorEvent((const HciResponse *)event, *size, INTEL_EV_SECURE_SEND)) {
+            m_downloadEventLen = *size < sizeof(m_downloadEvent) ? *size : (uint32_t)sizeof(m_downloadEvent);
+            memcpy(m_downloadEvent, raw, m_downloadEventLen);
+        }
+        XYLog("%s skipping event 0x%02x (%u bytes)\n", __FUNCTION__, *size ? raw[0] : 0, *size);
     }
-    return true;
+    return false;
 }
 
 bool BtIntel::
@@ -202,6 +233,10 @@ securedSend(uint8_t fragmentType, uint32_t len, const uint8_t *fragment)
     uint8_t evt[CMD_BUF_MAX_SIZE];
     uint32_t evtLen = 0;
     HciCommandHdr *hciCommand = (HciCommandHdr *)buf;
+    
+    /* The CSS header starts a download */
+    if (fragmentType == 0x00)
+        m_downloadEventLen = 0;
     
     while (len > 0) {
         uint8_t fragment_len = (len > 252) ? 252 : len;
@@ -217,8 +252,9 @@ securedSend(uint8_t fragmentType, uint32_t len, const uint8_t *fragment)
             return ret;
         }
         /* The bootloader acknowledges every fragment with a Command Complete: stop at the first one it refuses. */
-        if (evtLen >= 6 && evt[0] == HCI_EV_CMD_COMPLETE && (evt[3] | evt[4] << 8) == 0xfc09 && evt[5] != 0) {
-            XYLog("secure send refused (fragment type %u, status 0x%02x)\n", fragmentType, evt[5]);
+        uint8_t status = evt[0] == HCI_EV_CMD_STATUS ? evt[2] : evt[5];
+        if (status != 0) {
+            XYLog("secure send refused (fragment type %u, status 0x%02x)\n", fragmentType, status);
             return false;
         }
         

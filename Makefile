@@ -70,9 +70,9 @@ $(BUILD)/$(NAME): $(CONFIG)
 deps:
 	mkdir -p deps
 	[ -d $(MKSDK) ] || git clone https://github.com/acidanthera/MacKernelSDK $(MKSDK)
-	git -C $(MKSDK) checkout -q $(MKSDK_REF)
+	git -C $(MKSDK) checkout -q $(MKSDK_REF) || { git -C $(MKSDK) fetch -q origin && git -C $(MKSDK) checkout -q $(MKSDK_REF); }
 	[ -d $(LILU) ] || git clone https://github.com/acidanthera/Lilu $(LILU)
-	git -C $(LILU) checkout -q $(LILU_REF)
+	git -C $(LILU) checkout -q $(LILU_REF) || { git -C $(LILU) fetch -q origin && git -C $(LILU) checkout -q $(LILU_REF); }
 
 $(BUILD)/Devices.h: devices.txt scripts/gen_devices.py
 	@mkdir -p $(BUILD)
@@ -91,7 +91,7 @@ $(BUILD)/kmod_info.c: scripts/kmod_info.c.in Makefile
 	sed -e 's/@MODULE_START@/$(NAME)_kern_start/g' -e 's/@MODULE_STOP@/$(NAME)_kern_stop/g' \
 	    -e 's/@BUNDLE_ID@/$(BUNDLE_ID)/g' -e 's/@VERSION@/$(VERSION)/g' $< > $@
 
-$(BUILD)/obj/IntelBTUnified.o: src/IntelBTUnified.cpp $(BUILD)/Devices.h
+$(BUILD)/obj/IntelBTUnified.o: src/IntelBTUnified.cpp src/driver/HostDefaults.h $(BUILD)/Devices.h
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 $(BUILD)/obj/plugin_start.o: $(LILU)/Lilu/Library/plugin_start.cpp

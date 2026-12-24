@@ -53,7 +53,15 @@ build/driver_sim: $(SIM_DEPS) build/ibt_core.o
 build/driver_sim_cpp: $(SIM_DEPS)
 	$(CXX) $(SIM_FLAGS) -DIBT_RUST_NO driver_sim.cpp build/FwBinary.cpp $(DRV_SRC) -lz -o $@
 
-test: build/core_diff build/driver_sim build/driver_sim_cpp
+build/plugin.inc: gen_plugin.py ../src/IntelBTUnified.cpp
+	mkdir -p build
+	python3 -I gen_plugin.py $@
+
+build/plugin_test: plugin_test.cpp build/plugin.inc $(DRV)/HostDefaults.h
+	$(CXX) -std=gnu++17 -g -O1 -Wall -Wno-unused $(SAN) -Ibuild -I$(DRV) plugin_test.cpp -o $@ -pthread
+
+test: build/core_diff build/driver_sim build/driver_sim_cpp build/plugin_test
+	./build/plugin_test
 	./build/driver_sim
 	./build/driver_sim_cpp
 	cd ../IntelBTCoreRust && cargo test --lib
