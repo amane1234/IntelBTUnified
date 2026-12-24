@@ -72,6 +72,7 @@ struct FakeChip : ChipPort {
     bool hostReads = false;     // answers the reads of readHostDefaults()
     uint8_t leFeatures1 = 0x09; // 2M and Coded PHY
     uint16_t refuseOpcode = 0;
+    enum { Normal, Refused, OddSize } newVersion = Normal;  // the answer to the TLV Read Version while running
     int stallInterrupt = -1, stallBulk = -1;    // the read that ends in a stall instead of an event
     bool emptyTransfers = false;                // an empty transfer after every event
     enum { ResultInterrupt, ResultBulkBefore, ResultBulkAfter } resultOn = ResultInterrupt;
@@ -119,6 +120,10 @@ struct FakeChip : ChipPort {
         }
         switch (op) {
             case 0xfc05: {
+                if (operational && c[2] == 1 && newVersion != Normal) {
+                    event(complete(op, newVersion == Refused ? Bytes{0x12} : Bytes{0, 0x37, 0x13, 0, 0x23, 0, 0, 0, 0, 0, 0, 0, 0}));
+                    break;
+                }
                 Bytes p {0};
                 const Bytes &v = operational && !operationalVersion.empty() ? operationalVersion : version;
                 p.insert(p.end(), v.begin(), v.end());
@@ -202,7 +207,7 @@ struct FakeChip : ChipPort {
 };
 
 static int g_settling = 0;
-struct Result { bool ok; std::string name; uint64_t ms; };
+struct Result { bool ok; std::string name; uint64_t ms; std::string status; };
 
 static Result run(FakeChip &chip, BtIntel *bt, bool audioFirst = false, bool hostDefaults = false) {
     IOService client;
@@ -228,6 +233,9 @@ static Result run(FakeChip &chip, BtIntel *bt, bool audioFirst = false, bool hos
         char name[64];
         bt->getFirmwareName(name, sizeof(name));
         r.name = name;
+        char status[128];
+        bt->getStatus(status, sizeof(status));
+        r.status = status;
     }
     r.ms = (g_now - start) / 1000000;
     bt->release();
@@ -411,6 +419,44 @@ int main() {
         CHECK(!r.ok && r.ms < 2000 && d.commands.empty());
         g_settling = 0;
     }
+    // ---- AX201 whose firmware is running, and what the registry says of it
+    for (auto answer : {FakeChip::Normal, FakeChip::Refused, FakeChip::OddSize}) {
+        FakeChip c = legacy(0x13, 0, 4, "ibt-19-0-4.sfi");
+        c.operational = true;
+        c.newVersion = answer;
+        const uint8_t *build = nullptr;     // Write Boot Params: address (4), build number, week, year
+        for (size_t p = 0; p < c.image.size(); p += 3 + c.image[p + 2])
+            if (c.image[p] == 0x0e && c.image[p + 1] == 0xfc) { build = &c.image[p + 7]; break; }
+        c.operationalVersion = {0x37, 0x13, 0, 0x23, 4, build[0], build[1], build[2], 0};
+        g_case = "AX201 running the file's version";
+        FakeChip same = c;
+        Result r = run(same, new IntelBluetoothOpsGen3);
+        CHECK(r.ok && r.name == "ibt-19-0-4.sfi" && r.status == "already running: ibt-19-0-4.sfi" && same.bootloaderResets == 0);
+        g_case = "AX201 running another version";
+        FakeChip other = c;
+        other.operationalVersion[5] ^= 1;
+        r = run(other, new IntelBluetoothOpsGen3);
+        CHECK(!r.ok && r.status == "replacing the running firmware: ibt-19-0-4.sfi" && other.bootloaderResets == 1);
+        g_case = "AX201 running, file not in the kext";
+        FakeChip missing = c;
+        missing.operationalVersion[2] = 5;
+        r = run(missing, new IntelBluetoothOpsGen3);
+        CHECK(r.ok && r.name.empty() && r.status == "already running, file not in the kext: ibt-19-5-4.sfi" && missing.bootloaderResets == 0);
+    }
+    {
+        g_case = "status after loading";
+        FakeChip c = legacy(0x13, 0, 4, "ibt-19-0-4.sfi");
+        CHECK(run(c, new IntelBluetoothOpsGen3).status == "loaded: ibt-19-0-4.sfi");
+        FakeChip d = ax210();
+        CHECK(run(d, new IntelBluetoothOpsGen3).status == "loaded: ibt-0041-0041.sfi");
+        FakeChip e = legacy(0x13, 0, 4, "ibt-19-0-4.sfi");
+        e.version[2] = 5;
+        Result r = run(e, new IntelBluetoothOpsGen3);
+        CHECK(!r.ok && r.status == "no firmware, file not in the kext: ibt-19-5-4.sfi");
+        FakeChip f = ax210();
+        f.silent = true;
+        CHECK(run(f, new IntelBluetoothOpsGen3).status == "the controller does not answer");
+    }
     // ---- USB errors and events in other places than usual
     for (int at : {0, 1, 5}) {
         g_case = "stalled interrupt endpoint";
@@ -448,7 +494,7 @@ int main() {
         g_case = "refused Read Version";
         FakeChip c = ax210();
         c.refuseOpcode = 0xfc05;
-        CHECK(!run(c, new IntelBluetoothOpsGen3).ok);
+        CHECK(run(c, new IntelBluetoothOpsGen3).status == "already running, version not understood");
         g_case = "7265 with unrelated events before every answer";
         FakeChip d;
         d.gen1 = true;

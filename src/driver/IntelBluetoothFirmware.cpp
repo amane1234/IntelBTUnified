@@ -94,7 +94,12 @@ bool IntelBluetoothFirmware::start(IOService *provider)
         return fail();
     }
     XYLog("BT init succeed\n");
-    if (!m_pBTIntel->setup()) {
+    bool ready = m_pBTIntel->setup();
+    char status[128];
+    m_pBTIntel->getStatus(status, sizeof(status));
+    /* On the USB device: this service goes away when start() fails */
+    m_pDevice->setProperty("FirmwareStatus", status);
+    if (!ready) {
         m_pDevice->setProperty("FirmwareLoaded", false);
         return fail();
     }
@@ -118,8 +123,8 @@ bool IntelBluetoothFirmware::start(IOService *provider)
 void IntelBluetoothFirmware::publishReg(bool isSucceed, const char *fwName)
 {
     m_pDevice->setProperty("FirmwareLoaded", isSucceed);
-    // Tras un reinicio sin cortar la alimentacion el chip conserva el firmware y no se descarga
-    // nada: el nombre queda vacio.
+    // Sin nombre: el chip ya tenia firmware y no se ha podido comparar con un fichero del kext (no esta, o no se
+    // entiende la version del chip). FirmwareStatus, en el dispositivo USB, dice cual de las dos.
     if (isSucceed)
         setProperty("fw_name", fwName[0] ? fwName : "(already running)");
     // Monterey+

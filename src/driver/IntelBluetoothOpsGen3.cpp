@@ -35,12 +35,6 @@ readVersionTyP(void *version)
         return 0;
     }
     
-    /* The answer of a refused command has nothing else, and was taken for a version without fields */
-    if (resp->data[0]) {
-        XYLog("Intel Read Version command failed (%02x)\n", resp->data[0]);
-        return 0;
-    }
-    
     memcpy(version, resp->data, actLen - 5);
     
     return actLen - 5;
@@ -74,6 +68,8 @@ bootloaderSetupTLV(IntelVersionTLV *verTLV)
         XYLog("Boot failed\n");
         return false;
     }
+    
+    setStatus("loaded");
     
     setDsbr(verTLV);
     
@@ -128,11 +124,28 @@ setup()
     
     if (actLen <= 0) {
         XYLog("Reading Intel version command failed\n");
+        setStatus("the controller does not answer");
         return false;
     }
     
+    /* Some Gen 2 controllers refuse the new format, or answer it with something that is neither of the two, while
+     * their firmware is running. They still answer the legacy command, which says what is running.
+     */
+    memset(&verTLV, 0, sizeof(verTLV));
+    bool legacy = actLen == sizeof(IntelVersion) && verPtr->hw_platform == 0x37;
+    if (v[0] != 0 || (!legacy && (!parseVersionTLV(&verTLV, v, actLen) || INTEL_HW_PLATFORM(verTLV.cnvi_bt) != 0x37))) {
+        XYLog("Intel version not understood (status %02x, %d bytes), asking for the legacy one\n", v[0], actLen);
+        if (readVersion(verPtr) && verPtr->hw_platform == 0x37 && verPtr->hw_variant >= 0x0b && verPtr->hw_variant <= 0x14) {
+            legacy = true;
+        } else {
+            /* The driver is not attached to devices that are not supported, and this one answers: leave it as it is */
+            setStatus("already running, version not understood");
+            return true;
+        }
+    }
+    
     /* For Legacy device, check the HW platform value and size */
-    if (actLen == sizeof(IntelVersion) && verPtr->hw_platform == 0x37) {
+    if (legacy) {
         XYLog("Read the legacy Intel version information\n");
         
         /* Display version information */
@@ -164,23 +177,6 @@ setup()
                 return false;
         }
         
-        return true;
-    }
-    
-    /* memset ver_tlv to start with clean state as few fields are exclusive
-     * to bootloader mode and are not populated in operational mode
-     */
-    memset(&verTLV, 0, sizeof(verTLV));
-    
-    if (!parseVersionTLV(&verTLV, v, actLen)) {
-        XYLog("Failed to parse TLV version information\n");
-        return false;
-    }
-    
-    if (INTEL_HW_PLATFORM(verTLV.cnvi_bt) != 0x37) {
-        XYLog("Unsupported Intel hardware platform (0x%2x)\n",
-              INTEL_HW_PLATFORM(verTLV.cnvi_bt));
-        // TODO: We found that the Gen 2 bluetooth may return different size with IntelVersion when in OPERATIONAL mode, then the code will go here, considering we will not attach the really unsupported device to this driver, so we fake it as firmware loaded done here.
         return true;
     }
     
@@ -282,8 +278,10 @@ downloadFirmware(IntelVersionTLV *ver, uint32_t *bootParams)
     
     getFirmware(ver, fwname, sizeof(fwname), "sfi");
     
+    strlcpy(m_neededFirmware, fwname, sizeof(m_neededFirmware));
     fwData = requestFirmwareData(fwname, true);
     if (!fwData) {
+        setStatus(firmwareMode ? "already running, file not in the kext" : "no firmware, file not in the kext");
         if (firmwareMode) {
             /* Firmware has already been loaded */
             return true;
@@ -350,6 +348,7 @@ downloadFirmwareData(IntelVersionTLV *ver, OSData *fwData, uint32_t *bootParams,
                         ver->min_fw_build_yy,
                         fwData, bootParams) && ver->img_type == 0x03) {
         XYLog("Firmware already loaded\n");
+        setStatus("already running");
         /* Return -EALREADY to indicate that firmware has
          * already been loaded.
          */
@@ -364,8 +363,11 @@ downloadFirmwareData(IntelVersionTLV *ver, OSData *fwData, uint32_t *bootParams,
      * If the firmware version has changed that means it needs to be reset
      * to bootloader when operational so the new firmware can be loaded.
      */
-    if (ver->img_type == 0x03)
+    if (ver->img_type == 0x03) {
+        XYLog("Another firmware version is running, back to the bootloader\n");
+        setStatus("replacing the running firmware");
         return kIOReturnError;
+    }
     
     /* iBT hardware variants 0x0b, 0x0c, 0x11, 0x12, 0x13, 0x14 support
      * only RSA secure boot engine. Hence, the corresponding sfi file will

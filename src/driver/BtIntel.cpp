@@ -53,6 +53,13 @@ free()
     super::free();
 }
 
+void BtIntel::
+getStatus(char *status, size_t len)
+{
+    snprintf(status, len, "%s%s%s", m_status ? m_status : "setup failed",
+             m_neededFirmware[0] ? ": " : "", m_neededFirmware);
+}
+
 IOReturn BtIntel::
 waitForEvent(EventMatch match, uint16_t arg, void *event, uint32_t eventBufSize, uint32_t *size, int timeout)
 {

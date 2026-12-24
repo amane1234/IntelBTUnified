@@ -52,9 +52,10 @@ On an AX210 it shows `v12619` with 1.3.0's firmware and `v13719` with the previo
    them (BlueToolFixup's README calls it much less efficient); from macOS 15 the kext ignores that boot-arg. The test machine has
    both set; Bluetooth without them has not been tested.
 5. Reboot and check:
-   - `ioreg -rc IntelBluetoothFirmware | grep fw_name` → `ibt-0041-0041.sfi` on an AX210 (`(already running)` if the chip kept its
-     firmware across a reboot without a power cycle; that is normal, but a new firmware then only loads after a full shutdown,
-     see [Firmware](#firmware)).
+   - `ioreg -lw0 | grep FirmwareStatus` → `"loaded: ibt-0041-0041.sfi"` on an AX210, or `"already running: …"` if the chip kept its
+     firmware across a reboot without a power cycle (normal). It names the file your controller needs. With `file not in the kext`,
+     Bluetooth only works until the next full shutdown: build again with that file (or with all of them). (1.3.1 and earlier have
+     only `ioreg -rc IntelBluetoothFirmware | grep fw_name`, which says `(already running)` in both cases.)
    - `system_profiler SPBluetoothDataType` → `State: On`.
    - `ioreg -c IntelBTUnified -r` → the Lilu plugin is active (`VersionInfo`).
 
@@ -202,7 +203,7 @@ make -C tests                      # host tests: Rust parsers against the C++, d
 
 **Check the name before leaving firmwares out:** it depends on the computer as well as on the card, and without its file the controller
 stays without firmware. An AX201 uses `ibt-19-*` as USB `8087:0026` (up to 11th generation Intel CPUs) and `ibt-*-4150` with newer chipsets;
-a 9560, `ibt-17-*` and `ibt-*-2120`. With every firmware in the kext, `fw_name` (step 5 of the installation) tells which one yours is. The part after the first dash is the CNVi (in the CPU's chipset), the last one the card.
+a 9560, `ibt-17-*` and `ibt-*-2120`. `FirmwareStatus` (step 5 of the installation) tells which one yours is. The part after the first dash is the CNVi (in the CPU's chipset), the last one the card.
 
 To include only some firmwares, `FW` takes space-separated glob patterns (`make FW="ibt-XXXX-YYYY*"`; `ls fw/` lists the files,
 the `ibt-XXXX-YYYY` name comes from the log: `Found device firmware …`).
@@ -256,7 +257,8 @@ the `ibt-XXXX-YYYY` name comes from the log: `Found device firmware …`).
   - The bootloader's answers on the bulk endpoint are matched to their fragment, and its result of the download is also taken from
     there (Linux accepts it on both endpoints). Empty transfers are skipped instead of failing the command.
   - An interface of the previous USB configuration, still on its way out, could be taken for the new one.
-  - A refused Read Version counted as a working controller. 7265/3165/3168: an unrelated Command Complete deactivated the patch.
+  - Gen 2 controllers that do not answer the new Read Version while running are asked with the legacy one, so their firmware is
+    compared and named. 7265/3165/3168: an unrelated Command Complete deactivated the patch.
   - USB: a read that timed out was aborted without waiting, so it could still write into the buffer of the next one or complete on a
     freed object; failed transfers with data counted as events; the interface is retained and must be number 0 (HCI).
   - The random-address hook also accepts HCI requests with `bRequest` 0xE0, and `ibtp: routed …` is only logged when the hook is in place.

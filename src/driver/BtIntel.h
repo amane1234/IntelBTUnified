@@ -130,6 +130,9 @@ public:
     
     virtual bool getFirmwareName(char *fwname, size_t len) = 0;
     
+    /* What setup() did, for the registry: the kernel log loses the driver's lines within seconds */
+    void getStatus(char *status, size_t len);
+    
     bool securedSend(uint8_t fragmentType, uint32_t len, const uint8_t *fragment);
     
     bool enterMfg();
@@ -195,6 +198,10 @@ protected:
     /* The INTEL_EV_SECURE_SEND event, when it came through the bulk endpoint (length 0: it has not) */
     uint8_t m_downloadEvent[8];
     uint32_t m_downloadEventLen;
+    /* state is a literal; the file is the one the controller needs, in the kext or not */
+    void setStatus(const char *state) { m_status = state; }
+    const char *m_status;
+    char m_neededFirmware[64];
     /* The legacy bootloader variants don't seem to support the LE Coded PHY although they announce it */
     bool m_codedPhyBroken;
 };

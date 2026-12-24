@@ -43,6 +43,8 @@ bootloaderSetup(IntelVersion *ver)
         return false;
     }
     
+    setStatus("loaded");
+    
     if (!getFirmware(ver, &params, ddcname, sizeof(ddcname), "ddc")) {
         XYLog("Unsupported Intel firmware naming\n");
     } else {
@@ -135,6 +137,7 @@ downloadFirmware(IntelVersion *ver, IntelBootParams *params, uint32_t *bootParam
         switch (ver->hw_variant) {
             case 0x0b:    /* SfP */
             case 0x0c:    /* WsP */
+                setStatus("already running, version not checked");
                 return true;
         }
         
@@ -197,8 +200,10 @@ download:
         return false;
     }
     
+    strlcpy(m_neededFirmware, fwname, sizeof(m_neededFirmware));
     fwData = requestFirmwareData(fwname, true);
     if (!fwData) {
+        setStatus(firmwareMode ? "already running, file not in the kext" : "no firmware, file not in the kext");
         if (firmwareMode) {
             /* Firmware has already been loaded */
             return true;
@@ -264,6 +269,7 @@ downloadFirmwareData(IntelVersion *ver, OSData *fwData, uint32_t *bootParams)
      */
     if (sameVersion && ver->fw_variant == 0x23) {
         XYLog("Firmware already loaded\n");
+        setStatus("already running");
         /* Return -EALREADY to indicate that the firmware has
          * already been loaded.
          */
@@ -279,7 +285,8 @@ downloadFirmwareData(IntelVersion *ver, OSData *fwData, uint32_t *bootParams)
      * to bootloader when operational so the new firmware can be loaded.
      */
     if (ver->fw_variant == 0x23) {
-        XYLog("Unsupported fw variant: %d\n", ver->fw_variant);
+        XYLog("Another firmware version is running, back to the bootloader\n");
+        setStatus("replacing the running firmware");
         return kIOReturnInvalid;
     }
     

@@ -57,6 +57,7 @@ setup()
      * a patch.
      */
     fwData = getFirmware(&ver, fwname, sizeof(fwname));
+    strlcpy(m_neededFirmware, fwname, sizeof(m_neededFirmware));
     
     /* fw_patch_num indicates the version of patch the device currently
      * have. If there is no patch data in the device, it is always 0x00.
@@ -64,10 +65,12 @@ setup()
      */
     if (ver.fw_patch_num) {
         XYLog("Intel device is already patched. patch num: %02x\n", ver.fw_patch_num);
+        setStatus("already patched");
         goto complete;
     }
     
     if (!fwData) {
+        setStatus("running without a patch, no file in the kext");
         goto complete;
     }
     
@@ -135,6 +138,7 @@ setup()
         return false;
     }
     
+    setStatus("patched");
     XYLog("Intel BT fw patch 0x%02x completed & activated\n",
           ver.fw_patch_num);
     
@@ -147,6 +151,7 @@ exit_mfg_disable:
         return false;
     }
     
+    setStatus("configured, the file has no patch");
     XYLog("Intel firmware patch completed\n");
     goto complete;
     
@@ -161,6 +166,7 @@ exit_mfg_deactivate:
         XYLog("Exit mfg failed %d\n", __LINE__);
         return false;
     }
+    setStatus("patch refused by the controller");
     XYLog("Intel firmware patch completed and deactivated\n");
     
 complete:
