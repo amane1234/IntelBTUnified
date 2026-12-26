@@ -8,6 +8,7 @@
 //!   - a field is only taken from a TLV long enough for it; the C++ read past the TLV;
 //!   - the OTP BD address takes at most its 6 bytes; the C++ copied the TLV's length (up to 255 bytes) into the
 //!     6-byte field, past the end of the structure on the stack.
+#![forbid(unsafe_code)]
 
 /// IntelVersionTLV (BtIntel.h), packed: the fields at their offsets
 #[repr(C, packed)]

@@ -232,8 +232,7 @@ patching(OSData *fwData, const uint8_t **fw_ptr, bool *disablePatch)
     uint8_t sendBuf[CMD_BUF_MAX_SIZE];
     uint8_t respBuf[CMD_BUF_MAX_SIZE];
     HciCommandHdr *hciCmd = (HciCommandHdr *)sendBuf;
-    HciResponse *resp = (HciResponse *)respBuf;
-    uint32_t actRespLen = 0;
+    ibt_event answer;
     int remain = (int)(fwData->getLength() - (*fw_ptr - (uint8_t *)fwData->getBytesNoCopy()));
     
     /* The first byte indicates the types of the patch command or event.
@@ -314,13 +313,13 @@ patching(OSData *fwData, const uint8_t **fw_ptr, bool *disablePatch)
     hciCmd->len = cmd->len;
     memcpy(hciCmd->data, cmdParam, hciCmd->len);
     
-    if (!intelSendHCISyncEvent(hciCmd, resp, sizeof(respBuf), &actRespLen, evt->evt, HCI_INIT_TIMEOUT)) {
+    if (!intelSendHCISyncEvent(hciCmd, respBuf, sizeof(respBuf), &answer, evt->evt, HCI_INIT_TIMEOUT)) {
         XYLog("sending Intel patch command (0x%4.4x) failed\n", hciCmd->opcode);
         return false;
     }
     
     /* The answer has to be the one in the file: another one means that the controller refused the command. */
-    if (actRespLen != HCI_EVENT_HDR_SIZE + (uint32_t)evt->len ||
+    if (answer.len != HCI_EVENT_HDR_SIZE + (uint32_t)evt->len ||
         memcmp(respBuf + HCI_EVENT_HDR_SIZE, evtParam, evt->len) != 0) {
         XYLog("mismatch event for Intel patch command (0x%4.4x)\n", hciCmd->opcode);
         return false;

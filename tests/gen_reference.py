@@ -35,11 +35,14 @@ out = [
     "\n".join(l for l in bt_h.splitlines() if l.startswith(("#define RSA_HEADER_LEN", "#define CSS_HEADER_OFFSET",
                                                           "#define ECDSA_OFFSET", "#define ECDSA_HEADER_LEN",
                                                           "#define CMD_BUF_MAX_SIZE"))),
-    "\n".join(l for l in hci_h.splitlines() if l.startswith("#define HCI_COMMAND_HDR_SIZE")),
+    "\n".join(l for l in hci_h.splitlines() if l.startswith(("#define HCI_COMMAND_HDR_SIZE", "#define HCI_EVENT_HDR_SIZE",
+                                                          "#define HCI_EV_"))),
     between(gen2_hpp, "#define CMD_WRITE_BOOT_PARAMS", "} __attribute__((packed));"),
     between(gen3_hpp, "/* List of tlv type */", "};"),
     between(linux_h, "static inline u32 get_unaligned_le32", "\n}\n"),
     between(linux_h, "static inline u32 get_unaligned_le16", "\n}\n"),
+    # parseEvent()
+    "static ibt_event refParseEvent(const uint8_t *data, size_t size) {\n" + fallback(bt, "ibt_parse_event(") + "}",
     # BtIntel::loadDDCConfig(): the loop over the file
     "static bool refDDC(OSData *fwData) {\n    const uint8_t *fw_ptr;\n    uint8_t buf[CMD_BUF_MAX_SIZE];\n"
     "    HciCommandHdr *cmd = (HciCommandHdr *)buf;\n"

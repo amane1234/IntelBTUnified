@@ -19,6 +19,7 @@
 
 #include "USBDeviceController.hpp"
 #include "Hci.h"
+#include "ibt_core.h"
 
 typedef struct __attribute__((packed)) {
     uint8_t status;
@@ -168,18 +169,18 @@ protected:
     /* Sends cmd and waits for its Command Complete; events of other commands are skipped. The controller refusing
      * the command (status other than 0) is a failure when event is NULL; otherwise the caller gets the event and
      * looks at the status itself. */
-    bool intelSendHCISync(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, uint32_t *size, int timeout);
+    bool intelSendHCISync(HciCommandHdr *cmd, uint8_t *event, uint32_t eventBufSize, ibt_event *answer, int timeout);
     
-    bool intelSendHCISyncEvent(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, uint32_t *size, uint8_t syncEvent, int timeout);
+    bool intelSendHCISyncEvent(HciCommandHdr *cmd, uint8_t *event, uint32_t eventBufSize, ibt_event *answer, uint8_t syncEvent, int timeout);
     
-    bool intelBulkHCISync(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, uint32_t *size, int timeout);
+    bool intelBulkHCISync(HciCommandHdr *cmd, ibt_event *answer, int timeout);
     
     /* Reads events until one that match() accepts arrives, for at most timeout ms in total */
-    typedef bool (*EventMatch)(const HciResponse *resp, uint32_t len, uint16_t arg);
-    IOReturn waitForEvent(EventMatch match, uint16_t arg, void *event, uint32_t eventBufSize, uint32_t *size, int timeout);
+    typedef bool (*EventMatch)(const ibt_event *event, uint16_t arg);
+    IOReturn waitForEvent(EventMatch match, uint16_t arg, uint8_t *event, uint32_t eventBufSize, ibt_event *answer, int timeout);
     
     /* The Intel vendor event INTEL_EV_* */
-    IOReturn waitForVendorEvent(uint8_t type, void *event, uint32_t eventBufSize, uint32_t *size, int timeout);
+    IOReturn waitForVendorEvent(uint8_t type, ibt_event *answer, int timeout);
     
     /* After the firmware is sent: the bootloader's notification, false when it does not come or reports a failure */
     bool waitForDownloadDone();
@@ -195,9 +196,8 @@ protected:
     
 protected:
     USBDeviceController *m_pUSBDeviceController;
-    /* The INTEL_EV_SECURE_SEND event, when it came through the bulk endpoint (length 0: it has not) */
-    uint8_t m_downloadEvent[8];
-    uint32_t m_downloadEventLen;
+    /* The INTEL_EV_SECURE_SEND event, when it came through the bulk endpoint (len 0: it has not) */
+    ibt_event m_downloadEvent;
     /* state is a literal; the file is the one the controller needs, in the kext or not */
     void setStatus(const char *state) { m_status = state; }
     const char *m_status;

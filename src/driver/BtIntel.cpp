@@ -60,8 +60,49 @@ getStatus(char *status, size_t len)
              m_neededFirmware[0] ? ": " : "", m_neededFirmware);
 }
 
+/* The only place that reads the bytes of an event: the rest of the driver uses the result (ibt_core.h). */
+static ibt_event
+parseEvent(const uint8_t *data, size_t size)
+{
+#if defined(IBT_RUST)
+    return ibt_parse_event({ data, size });
+#else
+    ibt_event event = {};
+    
+    if (size < HCI_EVENT_HDR_SIZE)
+        return event;
+    /* What the transfer has after the event is not part of it */
+    if (size > HCI_EVENT_HDR_SIZE + (size_t)data[1])
+        size = HCI_EVENT_HDR_SIZE + (size_t)data[1];
+    event.code = data[0];
+    event.len = (uint16_t)size;
+    if (event.code == HCI_EV_CMD_COMPLETE && size >= 6) {
+        /* event, length, number of commands, opcode (2), status, ... */
+        event.kind = IBT_EVENT_COMMAND_END;
+        event.opcode = (uint16_t)(data[3] | data[4] << 8);
+        event.status = data[5];
+        event.params = 5;
+        event.params_len = (uint16_t)(size - 5);
+    } else if (event.code == HCI_EV_CMD_STATUS && size >= 6 && data[2] != 0) {
+        /* event, length, status, number of commands, opcode (2). Only a failed one ends the command. */
+        event.kind = IBT_EVENT_COMMAND_END;
+        event.opcode = (uint16_t)(data[4] | data[5] << 8);
+        event.status = data[2];
+    } else if (event.code == HCI_EV_VENDOR && size >= 3) {
+        /* event, length, type; for INTEL_EV_SECURE_SEND: result, opcode (2), status */
+        event.kind = IBT_EVENT_VENDOR;
+        event.vendor = data[2];
+        if (size >= 7) {
+            event.result = data[3];
+            event.status = data[6];
+        }
+    }
+    return event;
+#endif
+}
+
 IOReturn BtIntel::
-waitForEvent(EventMatch match, uint16_t arg, void *event, uint32_t eventBufSize, uint32_t *size, int timeout)
+waitForEvent(EventMatch match, uint16_t arg, uint8_t *event, uint32_t eventBufSize, ibt_event *answer, int timeout)
 {
     uint64_t now, deadline, left;
     uint32_t len = 0;
@@ -83,69 +124,61 @@ waitForEvent(EventMatch match, uint16_t arg, void *event, uint32_t eventBufSize,
         }
         if (len == 0)
             continue;
-        if (match((const HciResponse *)event, len, arg)) {
-            if (size)
-                *size = len;
+        *answer = parseEvent(event, len);
+        if (match(answer, arg))
             return kIOReturnSuccess;
-        }
-        XYLog("%s skipping event 0x%02x (%u bytes)\n", __FUNCTION__, *(uint8_t *)event, len);
+        XYLog("%s skipping event 0x%02x (%u bytes)\n", __FUNCTION__, answer->code, len);
     }
 }
 
-/* Command Complete: event, length, number of commands, opcode (2), status, ...
- * Command Status:   event, length, status, number of commands, opcode (2). Only a failed one ends the command. */
 static bool
-matchCommandEnd(const HciResponse *resp, uint32_t len, uint16_t opcode)
+matchCommandEnd(const ibt_event *event, uint16_t opcode)
 {
-    const uint8_t *raw = (const uint8_t *)resp;
-    
-    if (len < 6)
-        return false;
-    if (raw[0] == HCI_EV_CMD_COMPLETE)
-        return (raw[3] | raw[4] << 8) == opcode;
-    return raw[0] == HCI_EV_CMD_STATUS && raw[2] != 0 && (raw[4] | raw[5] << 8) == opcode;
+    return event->kind == IBT_EVENT_COMMAND_END && event->opcode == opcode;
 }
 
 static bool
-matchEventCode(const HciResponse *resp, uint32_t len, uint16_t code)
+matchEventCode(const ibt_event *event, uint16_t code)
 {
-    return len >= HCI_EVENT_HDR_SIZE && resp->evt.evt == code;
+    return event->len != 0 && event->code == code;
 }
 
 static bool
-matchVendorEvent(const HciResponse *resp, uint32_t len, uint16_t type)
+matchVendorEvent(const ibt_event *event, uint16_t type)
 {
-    return len > HCI_EVENT_HDR_SIZE && resp->evt.evt == HCI_EV_VENDOR && resp->numCommands == type;
+    return event->kind == IBT_EVENT_VENDOR && event->vendor == type;
 }
 
 IOReturn BtIntel::
-waitForVendorEvent(uint8_t type, void *event, uint32_t eventBufSize, uint32_t *size, int timeout)
+waitForVendorEvent(uint8_t type, ibt_event *answer, int timeout)
 {
-    return waitForEvent(matchVendorEvent, type, event, eventBufSize, size, timeout);
+    uint8_t buf[CMD_BUF_MAX_SIZE];
+    
+    return waitForEvent(matchVendorEvent, type, buf, sizeof(buf), answer, timeout);
 }
 
 bool BtIntel::
 waitForDownloadDone()
 {
-    /* event, length, INTEL_EV_SECURE_SEND, result, opcode (2), status */
-    uint8_t buf[CMD_BUF_MAX_SIZE];
-    uint32_t actLen = 0;
+    ibt_event event = m_downloadEvent;
     
-    if (m_downloadEventLen) {
-        /* It came through the bulk endpoint, before the answer to the last fragment */
-        memcpy(buf, m_downloadEvent, m_downloadEventLen);
-        actLen = m_downloadEventLen;
-    } else if (waitForVendorEvent(INTEL_EV_SECURE_SEND, buf, sizeof(buf), &actLen, 5000) != kIOReturnSuccess) {
+    /* It may have come through the bulk endpoint, before the answer to the last fragment */
+    if (event.len == 0 && waitForVendorEvent(INTEL_EV_SECURE_SEND, &event, 5000) != kIOReturnSuccess) {
         /* The firmware loading should not take longer than 5 seconds and thus just timeout if that happens and fail
          * the setup of this device. A bootloader can send its events through the bulk endpoint too: look there first. */
-        if (m_pUSBDeviceController->bulkPipeRead(buf, sizeof(buf), &actLen, 100) != kIOReturnSuccess ||
-            !matchVendorEvent((const HciResponse *)buf, actLen, INTEL_EV_SECURE_SEND)) {
+        uint8_t buf[CMD_BUF_MAX_SIZE];
+        uint32_t len = 0;
+        if (m_pUSBDeviceController->bulkPipeRead(buf, sizeof(buf), &len, 100) == kIOReturnSuccess)
+            event = parseEvent(buf, len);
+        else
+            event = {};
+        if (!matchVendorEvent(&event, INTEL_EV_SECURE_SEND)) {
             XYLog("waiting for firmware download done timeout\n");
             return false;
         }
     }
-    if (actLen >= 7 && buf[3] != 0) {
-        XYLog("Firmware rejected by the bootloader (result 0x%02x status 0x%02x)\n", buf[3], buf[6]);
+    if (event.result != 0) {
+        XYLog("Firmware rejected by the bootloader (result 0x%02x status 0x%02x)\n", event.result, event.status);
         return false;
     }
     XYLog("Notify: Firmware download done\n");
@@ -153,36 +186,35 @@ waitForDownloadDone()
 }
 
 bool BtIntel::
-intelSendHCISync(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, uint32_t *size, int timeout)
+intelSendHCISync(HciCommandHdr *cmd, uint8_t *event, uint32_t eventBufSize, ibt_event *answer, int timeout)
 {
 //    XYLog("%s cmd: 0x%02x len: %d\n", __PRETTY_FUNCTION__, cmd->opcode, cmd->len);
     IOReturn ret;
     uint8_t buf[CMD_BUF_MAX_SIZE];
     uint16_t opcode = OSSwapLittleToHostInt16(cmd->opcode);
-    const uint8_t *raw = (const uint8_t *)(event ? event : buf);
+    ibt_event end;
     
     if ((ret = m_pUSBDeviceController->sendHCIRequest(cmd, timeout)) != kIOReturnSuccess) {
         XYLog("%s sendHCIRequest failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
         return false;
     }
-    ret = waitForEvent(matchCommandEnd, opcode, event ? event : buf, event ? eventBufSize : (uint32_t)sizeof(buf), size, timeout);
+    ret = waitForEvent(matchCommandEnd, opcode, event ? event : buf, event ? eventBufSize : (uint32_t)sizeof(buf), &end, timeout);
     if (ret != kIOReturnSuccess) {
         XYLog("%s no answer to command 0x%04x: %s %d\n", __FUNCTION__, opcode, m_pUSBDeviceController->stringFromReturn(ret), ret);
         return false;
     }
-    if (raw[0] == HCI_EV_CMD_STATUS) {
-        XYLog("%s command 0x%04x failed (status 0x%02x)\n", __FUNCTION__, opcode, raw[2]);
-        return false;
-    }
-    if (raw[5] != 0) {
-        XYLog("%s command 0x%04x completed with status 0x%02x\n", __FUNCTION__, opcode, raw[5]);
-        return event != NULL;
+    if (answer)
+        *answer = end;
+    if (end.status != 0) {
+        XYLog("%s command 0x%04x failed (event 0x%02x, status 0x%02x)\n", __FUNCTION__, opcode, end.code, end.status);
+        /* A Command Status has no parameters for the caller to look at */
+        return event != NULL && end.params_len != 0;
     }
     return true;
 }
 
 bool BtIntel::
-intelSendHCISyncEvent(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, uint32_t *size, uint8_t syncEvent, int timeout)
+intelSendHCISyncEvent(HciCommandHdr *cmd, uint8_t *event, uint32_t eventBufSize, ibt_event *answer, uint8_t syncEvent, int timeout)
 {
     IOReturn ret;
     if (!event || eventBufSize == 0)
@@ -193,9 +225,9 @@ intelSendHCISyncEvent(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, ui
     }
     /* A Command Complete has to be the one of this command, as any event of another command has the same code */
     if (syncEvent == HCI_EV_CMD_COMPLETE)
-        ret = waitForEvent(matchCommandEnd, OSSwapLittleToHostInt16(cmd->opcode), event, eventBufSize, size, timeout);
+        ret = waitForEvent(matchCommandEnd, OSSwapLittleToHostInt16(cmd->opcode), event, eventBufSize, answer, timeout);
     else
-        ret = waitForEvent(matchEventCode, syncEvent, event, eventBufSize, size, timeout);
+        ret = waitForEvent(matchEventCode, syncEvent, event, eventBufSize, answer, timeout);
     if (ret != kIOReturnSuccess) {
         XYLog("%s event 0x%02x not received: %s %d\n", __FUNCTION__, syncEvent, m_pUSBDeviceController->stringFromReturn(ret), ret);
         return false;
@@ -204,11 +236,12 @@ intelSendHCISyncEvent(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, ui
 }
 
 bool BtIntel::
-intelBulkHCISync(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, uint32_t *size, int timeout)
+intelBulkHCISync(HciCommandHdr *cmd, ibt_event *answer, int timeout)
 {
 //    XYLog("%s cmd: 0x%02x len: %d\n", __FUNCTION__, cmd->opcode, cmd->len);
     IOReturn ret;
-    const uint8_t *raw = (const uint8_t *)event;
+    uint8_t buf[CMD_BUF_MAX_SIZE];
+    uint32_t len;
     if ((ret = m_pUSBDeviceController->bulkWrite(cmd, HCI_COMMAND_HDR_SIZE + cmd->len, timeout)) != kIOReturnSuccess) {
         XYLog("%s bulkWrite failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
         return false;
@@ -216,18 +249,17 @@ intelBulkHCISync(HciCommandHdr *cmd, void *event, uint32_t eventBufSize, uint32_
     /* The answer is the Command Complete. The result of the whole download can come first, or an event that is not for
      * this command: taking it for the answer would shift all the later ones. */
     for (int events = 0; events < 8; events++) {
-        *size = 0;
-        if ((ret = m_pUSBDeviceController->bulkPipeRead(event, eventBufSize, size, timeout)) != kIOReturnSuccess) {
+        len = 0;
+        if ((ret = m_pUSBDeviceController->bulkPipeRead(buf, sizeof(buf), &len, timeout)) != kIOReturnSuccess) {
             XYLog("%s bulkPipeRead failed: %s %d\n", __FUNCTION__, m_pUSBDeviceController->stringFromReturn(ret), ret);
             return false;
         }
-        if (matchCommandEnd((const HciResponse *)event, *size, OSSwapLittleToHostInt16(cmd->opcode)))
+        *answer = parseEvent(buf, len);
+        if (matchCommandEnd(answer, OSSwapLittleToHostInt16(cmd->opcode)))
             return true;
-        if (matchVendorEvent((const HciResponse *)event, *size, INTEL_EV_SECURE_SEND)) {
-            m_downloadEventLen = *size < sizeof(m_downloadEvent) ? *size : (uint32_t)sizeof(m_downloadEvent);
-            memcpy(m_downloadEvent, raw, m_downloadEventLen);
-        }
-        XYLog("%s skipping event 0x%02x (%u bytes)\n", __FUNCTION__, *size ? raw[0] : 0, *size);
+        if (matchVendorEvent(answer, INTEL_EV_SECURE_SEND))
+            m_downloadEvent = *answer;
+        XYLog("%s skipping event 0x%02x (%u bytes)\n", __FUNCTION__, answer->code, len);
     }
     return false;
 }
@@ -237,13 +269,12 @@ securedSend(uint8_t fragmentType, uint32_t len, const uint8_t *fragment)
 {
     bool ret = true;
     uint8_t buf[CMD_BUF_MAX_SIZE];
-    uint8_t evt[CMD_BUF_MAX_SIZE];
-    uint32_t evtLen = 0;
+    ibt_event answer;
     HciCommandHdr *hciCommand = (HciCommandHdr *)buf;
     
     /* The CSS header starts a download */
     if (fragmentType == 0x00)
-        m_downloadEventLen = 0;
+        m_downloadEvent = {};
     
     while (len > 0) {
         uint8_t fragment_len = (len > 252) ? 252 : len;
@@ -254,14 +285,13 @@ securedSend(uint8_t fragmentType, uint32_t len, const uint8_t *fragment)
         hciCommand->data[0] = fragmentType;
         memcpy(hciCommand->data + 1, fragment, fragment_len);
         
-        if (!(ret = intelBulkHCISync(hciCommand, evt, sizeof(evt), &evtLen, HCI_INIT_TIMEOUT))) {
+        if (!(ret = intelBulkHCISync(hciCommand, &answer, HCI_INIT_TIMEOUT))) {
             XYLog("secure send failed\n");
             return ret;
         }
         /* The bootloader acknowledges every fragment with a Command Complete: stop at the first one it refuses. */
-        uint8_t status = evt[0] == HCI_EV_CMD_STATUS ? evt[2] : evt[5];
-        if (status != 0) {
-            XYLog("secure send refused (fragment type %u, status 0x%02x)\n", fragmentType, status);
+        if (answer.status != 0) {
+            XYLog("secure send refused (fragment type %u, status 0x%02x)\n", fragmentType, answer.status);
             return false;
         }
         
@@ -329,7 +359,7 @@ intelVersionInfo(IntelVersion *ver)
 bool BtIntel::
 intelBoot(uint32_t bootAddr)
 {
-    uint8_t buf[CMD_BUF_MAX_SIZE];
+    ibt_event event;
     
     if (!sendIntelReset(bootAddr)) {
         XYLog("Intel Soft Reset failed\n");
@@ -344,7 +374,7 @@ intelBoot(uint32_t bootAddr)
      * 5 seconds. However if that happens, then just fail the setup
      * since something went wrong.
      */
-    IOReturn ret = waitForVendorEvent(INTEL_EV_BOOTUP, buf, sizeof(buf), NULL, 5000);
+    IOReturn ret = waitForVendorEvent(INTEL_EV_BOOTUP, &event, 5000);
     if (ret != kIOReturnSuccess) {
         XYLog("Intel boot failed\n");
         if (ret == kIOReturnTimeout) {
@@ -401,7 +431,7 @@ loadDDCConfig(const char *ddcFileName)
         const uint8_t *ddc = (const uint8_t *)fwData->getBytesNoCopy();
         size_t ddcLen = fwData->getLength(), pos = 0, entry = 0;
         while (true) {
-            if (!ibt_fw_next_ddc(ddc, ddcLen, pos, &entry)) {
+            if (!ibt_fw_next_ddc({ ddc, ddcLen }, pos, &entry)) {
                 XYLog("Malformed DDC file at offset %zu\n", pos);
                 OSSafeReleaseNULL(fwData);
                 return false;

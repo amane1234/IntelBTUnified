@@ -241,12 +241,14 @@ the `ibt-XXXX-YYYY` name comes from the log: `Found device firmware …`).
   the wrong `stop(this)` call); a leaked reference on `fw_name`; chip generation now taken from `devices.txt`; the uncompressed firmware size is
   stored when packaging instead of assuming 4×; its own `_start`/`_stop` removed, which overrode the ones from `libkmod`.
 - **Packaging:** a single bundle and a generated `Info.plist`; reproducible builds without Xcode.
-- **Parsing in Rust (`IntelBTCoreRust`, `src/driver/ibt_core.h`):** the TLV version information the controller sends and the pieces
-  of the `.sfi`/`.ddc` files (boot parameters, header checks, Data fragments, DDC entries) are parsed by a `no_std` Rust object with
+- **Parsing in Rust (`IntelBTCoreRust`, `src/driver/ibt_core.h`):** the events and the TLV version information the controller sends
+  and the pieces of the `.sfi`/`.ddc` files (boot parameters, header checks, Data fragments, DDC entries) are parsed by a `no_std` Rust object with
   every offset checked. The C++ read past its buffers on malformed data: a TLV running past the 256-byte event, and an OTP BD address
   TLV copied with its own length (up to 255 bytes) into a 6-byte field on the stack; a `.ddc` entry of 253 or more bytes overflowed the
   256-byte command buffer, and one of 255 made the loop never advance. Well-formed data gives the same commands as before
-  (`make -C tests` compares them). `make RUST=0` builds the C++, which now has the same checks.
+  (`make -C tests` compares them). `make RUST=0` builds the C++, which now has the same checks. The
+  parsers forbid `unsafe`; the crate has two `unsafe` blocks, both in `ffi.rs`: the slice made from the driver's pointer and length,
+  and the trap of the panic handler, which the compiler leaves out because nothing can panic.
 - **Linux defaults, not run on hardware yet:** the driver lets the controller suspend when idle once the firmware is loaded, waits 5 s
   for it to boot, and applies the transmit power tables of the computer; newer firmwares. The whole list, with what is left out and
   why: [docs/LINUX_DEFAULTS.md](docs/LINUX_DEFAULTS.md).

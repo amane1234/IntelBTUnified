@@ -84,26 +84,25 @@ setEventMaskMfg(bool debug)
 bool BtIntel::
 readVersion(IntelVersion *version)
 {
-    uint32_t actLen = 0;
+    ibt_event answer;
     HciCommandHdr cmd = {
         .opcode = OSSwapHostToLittleInt16(0xfc05),
         .len = 0,
     };
     uint8_t buf[CMD_BUF_MAX_SIZE];
-    HciResponse *resp = (HciResponse *)buf;
     
     memset(buf, 0, sizeof(buf));
-    if (!intelSendHCISync(&cmd, resp, sizeof(buf), &actLen, HCI_CMD_TIMEOUT)) {
+    if (!intelSendHCISync(&cmd, buf, sizeof(buf), &answer, HCI_CMD_TIMEOUT)) {
         XYLog("Reading Intel version information failed\n");
         return false;
     }
     
-    if (actLen - 5 != sizeof(*version)) {
-        XYLog("Intel version event size mismatch (act: %d, ver: %d)\n", actLen, (int)sizeof(*version));
+    if (answer.params_len != sizeof(*version)) {
+        XYLog("Intel version event size mismatch (act: %d, ver: %d)\n", answer.params_len, (int)sizeof(*version));
         return false;
     }
     
-    memcpy(version, resp->data, actLen - 5);
+    memcpy(version, buf + answer.params, sizeof(*version));
     
     if (version->status) {
         XYLog("Intel version command failed (%02x)\n", version->status);
@@ -133,26 +132,25 @@ sendIntelReset(uint32_t bootParam)
 bool BtIntel::
 readBootParams(IntelBootParams *params)
 {
-    uint32_t actLen = 0;
+    ibt_event answer;
     HciCommandHdr cmd = {
         .opcode = OSSwapHostToLittleInt16(0xfc0d),
         .len = 0,
     };
     uint8_t buf[CMD_BUF_MAX_SIZE];
-    HciResponse *resp = (HciResponse *)buf;
     
     memset(buf, 0, sizeof(buf));
-    if (!intelSendHCISync(&cmd, resp, sizeof(buf), &actLen, HCI_INIT_TIMEOUT)) {
+    if (!intelSendHCISync(&cmd, buf, sizeof(buf), &answer, HCI_INIT_TIMEOUT)) {
         XYLog("Reading Intel boot parameters failed\n");
         return false;
     }
     
-    if (actLen - 5 != sizeof(*params)) {
+    if (answer.params_len != sizeof(*params)) {
         XYLog("Intel boot parameters size mismatch\n");
         return false;
     }
     
-    memcpy(params, resp->data, actLen - 5);
+    memcpy(params, buf + answer.params, sizeof(*params));
     
     if (params->status) {
         XYLog("Intel boot parameters command failed (%02x)\n", params->status);

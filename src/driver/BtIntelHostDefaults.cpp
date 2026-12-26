@@ -32,22 +32,22 @@ bool BtIntel::
 readCommand(uint16_t opcode, uint8_t *data, uint32_t len)
 {
     uint8_t buf[CMD_BUF_MAX_SIZE];
-    uint32_t actLen = 0;
+    ibt_event answer;
     HciCommandHdr cmd = {
         .opcode = OSSwapHostToLittleInt16(opcode),
         .len = 0,
     };
     
     memset(buf, 0, sizeof(buf));
-    if (!intelSendHCISync(&cmd, buf, sizeof(buf), &actLen, HCI_CMD_TIMEOUT)) {
+    if (!intelSendHCISync(&cmd, buf, sizeof(buf), &answer, HCI_CMD_TIMEOUT)) {
         return false;
     }
-    /* event, length, number of commands, opcode (2), status */
-    if (buf[5] != 0 || actLen < 6 + len) {
-        XYLog("%s 0x%04x: status 0x%02x, %u bytes\n", __FUNCTION__, opcode, buf[5], actLen);
+    /* The status, then the data */
+    if (answer.status != 0 || answer.params_len < 1 + len) {
+        XYLog("%s 0x%04x: status 0x%02x, %u bytes\n", __FUNCTION__, opcode, answer.status, answer.params_len);
         return false;
     }
-    memcpy(data, buf + 6, len);
+    memcpy(data, buf + answer.params + 1, len);
     return true;
 }
 

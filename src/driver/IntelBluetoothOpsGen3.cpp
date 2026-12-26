@@ -17,27 +17,22 @@ int IntelBluetoothOpsGen3::
 readVersionTyP(void *version)
 {
     uint8_t buf[CMD_BUF_MAX_SIZE], temp[CMD_BUF_MAX_SIZE];
-    uint actLen = 0;
+    ibt_event answer;
     HciCommandHdr *cmd = (HciCommandHdr *)buf;
-    HciResponse *resp = (HciResponse *)temp;
     
     memset(temp, 0, sizeof(temp));
     cmd->opcode = OSSwapHostToLittleInt16(0xfc05);
     cmd->len = 1;
     cmd->data[0] = 0xFF;
-    if (!intelSendHCISync(cmd, resp, sizeof(buf), &actLen, HCI_CMD_TIMEOUT)) {
+    if (!intelSendHCISync(cmd, temp, sizeof(temp), &answer, HCI_CMD_TIMEOUT)) {
         XYLog("Reading Intel version information failed\n");
         return 0;
     }
     
-    if (actLen <= 5 || actLen - 5 > CMD_BUF_MAX_SIZE) {
-        XYLog("Intel version size invalid (act: %d)\n", actLen);
-        return 0;
-    }
+    /* At least the status, and never more than temp, which is as large as version */
+    memcpy(version, temp + answer.params, answer.params_len);
     
-    memcpy(version, resp->data, actLen - 5);
-    
-    return actLen - 5;
+    return answer.params_len;
 }
 
 bool IntelBluetoothOpsGen3::
@@ -384,7 +379,7 @@ downloadFirmwareData(IntelVersionTLV *ver, OSData *fwData, uint32_t *bootParams,
 #if defined(IBT_RUST)
     (void)cssHeaderVer;
     XYLog("%s hwVariant: %d sbeType: %d\n", __FUNCTION__, hwVariant, sbeType);
-    switch (ibt_fw_plan((const uint8_t *)fwData->getBytesNoCopy(), fwData->getLength(), hwVariant, sbeType)) {
+    switch (ibt_fw_plan({ (const uint8_t *)fwData->getBytesNoCopy(), fwData->getLength() }, hwVariant, sbeType)) {
         case IBT_FW_PLAN_RSA:
             if (!rsaHeaderSecureSend(fwData)) {
                 XYLog("Send RSA header failed\n");
@@ -532,7 +527,7 @@ parseVersionTLV(IntelVersionTLV *version, const uint8_t *versionDataPtr, int len
     static_assert(sizeof(IntelVersionTLV) == 45, "IntelVersionTLV layout (tlv.rs)");
     /* The status byte, then TLVs; only the fields of TLVs that lie inside the data are taken. A TLV running past
      * the end ends the parsing, which goes on with what was read, as before. */
-    if (!ibt_parse_version_tlv(version, versionDataPtr, len > 0 ? (size_t)len : 0))
+    if (!ibt_parse_version_tlv(version, { versionDataPtr, len > 0 ? (size_t)len : 0 }))
         XYLog("Truncated TLV version information\n");
 #else
     IntelTLV *tlv;
@@ -653,10 +648,9 @@ parseVersionTLV(IntelVersionTLV *version, const uint8_t *versionDataPtr, int len
 bool IntelBluetoothOpsGen3::
 readVersionTLV(IntelVersionTLV *version)
 {
-    uint32_t actLen = 0;
+    ibt_event answer;
     uint8_t sendBuf[CMD_BUF_MAX_SIZE];
     uint8_t respBuf[CMD_BUF_MAX_SIZE];
-    HciResponse *resp = (HciResponse *)respBuf;
     HciCommandHdr *cmd = (HciCommandHdr *)sendBuf;
     const uint8_t *versionDataPtr;
     int len = 0;
@@ -669,18 +663,18 @@ readVersionTLV(IntelVersionTLV *version)
     memset(respBuf, 0, sizeof(respBuf));
     /* parseVersionTLV() only sets the fields of the TLVs it finds */
     memset(version, 0, sizeof(*version));
-    if (!intelSendHCISync(cmd, resp, sizeof(respBuf), &actLen, HCI_CMD_TIMEOUT)) {
+    if (!intelSendHCISync(cmd, respBuf, sizeof(respBuf), &answer, HCI_CMD_TIMEOUT)) {
         XYLog("Reading Intel version information failed\n");
         return false;
     }
     
-    if (actLen <= 5 || resp->data[0]) {
-        XYLog("Intel Read Version command failed (%02x, %d bytes)\n", resp->data[0], actLen);
+    if (answer.status != 0) {
+        XYLog("Intel Read Version command failed (%02x, %d bytes)\n", answer.status, answer.params_len);
         return false;
     }
     
-    versionDataPtr = resp->data;
-    len = actLen - 5;
+    versionDataPtr = respBuf + answer.params;
+    len = answer.params_len;
     
     parseVersionTLV(version, versionDataPtr, len);
     

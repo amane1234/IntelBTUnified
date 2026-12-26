@@ -12,6 +12,7 @@
 //! an error instead of reading past the file; a DDC entry longer than the 253 bytes its command buffer holds
 //! (loadDDCConfig() wrote up to 2 bytes past its 256-byte stack buffer, and looped forever on a length byte of
 //! 255) is an error too.
+#![forbid(unsafe_code)]
 
 /// FWCommandHdr / HciCommandHdr: opcode (2), parameter length (1)
 const CMD_HDR: usize = 3;

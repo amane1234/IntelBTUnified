@@ -63,8 +63,8 @@ static bool rsaHeaderSecureSend(OSData *) { g_sent.push_back("rsa"); return true
 static bool ecdsaHeaderSecureSend(OSData *) { g_sent.push_back("ecdsa"); return true; }
 static bool downloadFirmwarePayload(OSData *, size_t offset) { g_sent.push_back("payload " + std::to_string(offset)); return true; }
 
-#include "reference.inc"
 #include "ibt_core.h"
+#include "reference.inc"
 
 static uint64_t g_seed = 0x9e3779b97f4a7c15ull;
 static uint64_t rnd() {
@@ -109,7 +109,7 @@ static void checkTLV() {
     memset(&ref, 0xa5, sizeof(ref));
     memset(&rust, 0xa5, sizeof(rust));
     refParseVersionTLV(&ref, buf.p, (int)buf.n);
-    bool complete = ibt_parse_version_tlv(&rust, buf.p, buf.n);
+    bool complete = ibt_parse_version_tlv(&rust, {buf.p, buf.n});
     CHECK(complete, "well-formed TLVs reported truncated");
     CHECK(memcmp(&ref, &rust, sizeof(ref)) == 0, "TLV fields differ (%zu bytes)", d.size());
 
@@ -121,8 +121,23 @@ static void checkTLV() {
     memset(&ref, 0xa5, sizeof(ref));
     memset(&rust, 0xa5, sizeof(rust));
     if (b2.n) refParseVersionTLV(&ref, b2.p, (int)b2.n);
-    ibt_parse_version_tlv(&rust, b2.p, b2.n);
+    ibt_parse_version_tlv(&rust, {b2.p, b2.n});
     CHECK(memcmp(&ref, &rust, sizeof(ref)) == 0, "malformed TLV fields differ (%zu bytes)", b2.n);
+}
+
+// ---------------------------------------------------------------- events
+
+static void checkEvent() {
+    static const uint8_t codes[] = {0x0e, 0x0f, 0xff, 0x3e};
+    std::vector<uint8_t> e(chance(70) ? 2 + below(12) : below(257));
+    for (auto &x : e) x = chance(30) ? 0 : (uint8_t)rnd();
+    if (!e.empty() && chance(90)) e[0] = codes[below(4)];
+    if (e.size() > 1 && chance(70)) e[1] = (uint8_t)(e.size() - 2);     // or a length that is not its own
+    OSData buf(e);
+    ibt_event ref = refParseEvent(buf.p, buf.n), rust = ibt_parse_event({buf.p, buf.n});
+    CHECK(memcmp(&ref, &rust, sizeof(ref)) == 0, "events differ (%zu bytes, code %02x)", e.size(), e.empty() ? 0 : e[0]);
+    CHECK(rust.len <= buf.n && (size_t)rust.params + rust.params_len <= rust.len, "event out of range");
+    CHECK((rust.params_len != 0) == (rust.kind == IBT_EVENT_COMMAND_END && rust.code == 0x0e), "parameters of kind %d", rust.kind);
 }
 
 // ---------------------------------------------------------------- firmware files
@@ -167,7 +182,7 @@ static std::vector<std::string> rustPayload(OSData &fw, size_t offset, bool &ok)
     ok = true;
     size_t frag = 0;
     while (offset < fw.n) {
-        if (!ibt_fw_next_fragment(fw.p, fw.n, offset, &frag) || !frag) { ok = false; break; }
+        if (!ibt_fw_next_fragment({fw.p, fw.n}, offset, &frag) || !frag) { ok = false; break; }
         securedSend(0x01, (uint32_t)frag, fw.p + offset);
         offset += frag;
     }
@@ -199,7 +214,7 @@ static void checkFirmware() {
         uint32_t refAddr = 0;
         bool refRes = refFirmwareVersion(match ? num : (uint8_t)(num + 1), ww, yy, &f, &refAddr);
         ibt_boot_params bp {};
-        bool found = ibt_fw_boot_params(f.p, f.n, &bp);
+        bool found = ibt_fw_boot_params({f.p, f.n}, &bp);
         CHECK(found == withBp, "boot params found %d, placed %d", found, withBp);
         if (found) {
             bool rustRes = (match ? num : (uint8_t)(num + 1)) == bp.build_num && ww == bp.build_ww && yy == bp.build_yy;
@@ -221,7 +236,7 @@ static void checkFirmware() {
         ibt_boot_params bp {};
         uint32_t refAddr = 0;
         bool refRes = refFirmwareVersion(num, ww, yy, &f, &refAddr);
-        bool found = ibt_fw_boot_params(f.p, f.n, &bp);
+        bool found = ibt_fw_boot_params({f.p, f.n}, &bp);
         CHECK(bp.boot_addr == refAddr && refRes == (found && bp.build_num == num && bp.build_ww == ww && bp.build_yy == yy),
               "malformed boot params differ");
     }
@@ -241,7 +256,7 @@ static void checkPlan() {
     g_sent.clear();
     IOReturn ret = refPlan(&f, hw, sbe);
     auto ref = g_sent;
-    uint32_t plan = ibt_fw_plan(f.p, f.n, hw, sbe);
+    uint32_t plan = ibt_fw_plan({f.p, f.n}, hw, sbe);
     std::vector<std::string> rust;
     switch (plan) {
         case IBT_FW_PLAN_RSA: rust = {"rsa", "payload 644"}; break;
@@ -255,7 +270,7 @@ static void checkPlan() {
     // files too short for their headers
     for (size_t n : {0u, 7u, 11u, 643u, 644u, 655u, 963u}) {
         OSData s(std::vector<uint8_t>(fw.begin(), fw.begin() + n));
-        uint32_t p = ibt_fw_plan(s.p, s.n, hw, sbe);
+        uint32_t p = ibt_fw_plan({s.p, s.n}, hw, sbe);
         g_sent.clear();
         bool refFailed = refPlan(&s, hw, sbe) != kIOReturnSuccess;
         CHECK(p == IBT_FW_PLAN_NOTHING ? g_sent.empty() : refFailed == (p > IBT_FW_PLAN_ECDSA), "short file of %zu: plan %u", n, p);
@@ -282,7 +297,7 @@ static void checkDDC() {
     uint8_t buf[CMD_BUF_MAX_SIZE];
     auto cmd = reinterpret_cast<HciCommandHdr *>(buf);
     while (true) {
-        if (!ibt_fw_next_ddc(f.p, f.n, pos, &entry)) { ok = false; break; }
+        if (!ibt_fw_next_ddc({f.p, f.n}, pos, &entry)) { ok = false; break; }
         if (!entry) break;
         cmd->opcode = 0xfc8b;
         cmd->len = (uint8_t)entry;
@@ -296,7 +311,7 @@ static void checkDDC() {
     if (chance(30)) { bad.push_back((uint8_t)(253 + below(3))); bad.insert(bad.end(), 300, 0); }
     OSData b(bad);
     size_t entries = 0;
-    for (pos = 0; (ok = ibt_fw_next_ddc(b.p, b.n, pos, &entry)) && entry; pos += entry, entries++)
+    for (pos = 0; (ok = ibt_fw_next_ddc({b.p, b.n}, pos, &entry)) && entry; pos += entry, entries++)
         CHECK(entry <= CMD_BUF_MAX_SIZE - 3 && pos + entry <= b.n, "DDC entry out of range");
     g_sent.clear();
     bool refOk = refDDC(&b);
@@ -305,6 +320,7 @@ static void checkDDC() {
 
 int main() {
     long cases = getenv("CASES") ? atol(getenv("CASES")) : 200000;
+    for (long i = 0; i < cases; i++) checkEvent();
     for (long i = 0; i < cases; i++) checkTLV();
     for (long i = 0; i < cases / 4; i++) checkFirmware();
     for (long i = 0; i < cases; i++) checkPlan();

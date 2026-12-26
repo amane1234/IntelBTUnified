@@ -27,21 +27,13 @@ typedef struct __attribute__((packed))
     uint8_t     len;
 } HciEventHdr;
 
-typedef struct __attribute__((packed)) 
-{
-    HciEventHdr evt;
-    uint8_t     numCommands;
-    uint16_t    opcode;
-    uint8_t     data[];
-} HciResponse;
-
 
 /* HCI events */
 #define HCI_EV_CMD_COMPLETE     0x0e
 #define HCI_EV_CMD_STATUS       0x0f
 #define HCI_EV_VENDOR           0xff
 
-/* Intel vendor events: the byte after the event header (HciResponse.numCommands) */
+/* Intel vendor events: the byte after the event header */
 #define INTEL_EV_BOOTUP         0x02
 #define INTEL_EV_SECURE_SEND    0x06
 
