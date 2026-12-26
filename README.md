@@ -76,6 +76,7 @@ On an AX210 it shows `v12619` with 1.3.0's firmware and `v13719` with the previo
 | `-ibthostdefaults` | After 1.3.1, off by default. Sends the power and speed defaults of Linux' Bluetooth core that `bluetoothd` has not set itself. Experimental, see [Linux defaults](docs/LINUX_DEFAULTS.md). |
 | `-ibtnoidle` | Keeps the firmware driver in the power plane after loading the firmware, as up to 1.3.1, which prevents the controller from suspending when idle. Try it if Bluetooth lags or drops after a while without use. |
 | `-ibtnoacpi` | Ignores the transmit power tables of the computer (ACPI `BRDS` and `PPAG`). |
+| `-btlfxa2dpcheckforce` | With `-btlfxa2dpcheck`: applies it on macOS builds that have not been checked too. |
 | `-ibtnoevict` | Does not evict patched pages before a pagein (see below). Only for diagnosis: brings back the `bluetoothd` crash loop. |
 | `-ibtnorevalidate` | Does not validate patched pages with their original bytes (see below). Only for diagnosis: leaves `bluetoothd` exposed to the "Code Signature Invalid" kills described below. |
 
@@ -158,8 +159,14 @@ same name, so a config written for upstream works unchanged. There are two patte
 It is **untested on hardware here**: the test machine only has a headset that is not affected. To try it, add `-btlfxa2dpcheck` to the
 boot-args, reboot and reconnect the headphones. To check that it applied, run `sudo dmesg | grep -i a2dp` (see
 [Reading the kernel logs](#reading-the-kernel-logs)): you should see a line saying the workaround is enabled and one like
-`btlfx: patched /usr/sbin/bluetoothd: fast-connect A2DP gate (macOS 14+)` (or `(macOS 12/13)`). If the pattern does not match your
-macOS build, the "patched" line does not appear.
+`btlfx: patched /usr/sbin/bluetoothd: fast-connect A2DP gate`.
+
+After 1.3.1 the patch is only applied on macOS builds whose `bluetoothd` has been checked, for now `24H232` (`sw_vers` shows yours):
+its pattern is code that the compiler writes in many places, and on that build the one of 1.3.1 also matched the "Unable to get
+firmware image file buffer" error and turned it into a success. The pattern is now longer, and a second match is left alone and logged.
+On another build, `python3 scripts/check_a2dp.py` says whether the pattern matches the `bluetoothd` of your Mac exactly once
+(`--legacy` on macOS 12/13); if it does, add `-btlfxa2dpcheckforce` next to `-btlfxa2dpcheck`. Both come from
+[BlueToolFixup-FixA2DP-BLE](https://github.com/amane1234/BlueToolFixup-FixA2DP-BLE).
 
 With the BlueToolFixup-FixA2DP fork, `-btlfxallowanyaddr` made the iPhone's hotspot unusable on one machine, and `-btlfxa2dpcheck` on
 its own kept AirPods working and the hotspot joined

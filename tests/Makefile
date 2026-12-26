@@ -58,9 +58,10 @@ build/plugin.inc: gen_plugin.py ../src/IntelBTUnified.cpp
 	python3 -I gen_plugin.py $@
 
 build/plugin_test: plugin_test.cpp build/plugin.inc $(DRV)/HostDefaults.h
-	$(CXX) -std=gnu++17 -g -O1 -Wall -Wno-unused $(SAN) -Ibuild -I$(DRV) plugin_test.cpp -o $@ -pthread
+	$(CXX) -std=gnu++17 -g -O1 -Wall -Wno-unused -Wno-unknown-pragmas $(SAN) -Ibuild -I$(DRV) plugin_test.cpp -o $@ -pthread
 
 test: build/core_diff build/driver_sim build/driver_sim_cpp build/plugin_test
+	python3 -I check_a2dp_test.py
 	./build/plugin_test
 	./build/driver_sim
 	./build/driver_sim_cpp

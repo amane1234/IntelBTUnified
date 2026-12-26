@@ -321,13 +321,21 @@ static const uint8_t kSkipInternalControllerNVRAMCheckPatched13_3[] = {
 // reconexion Fast-Connect (OpenIntelWireless/IntelBluetoothFirmware#462). Se fuerza la rama de exito.
 // Portado de acidanthera/BrcmPatchRAM 9fa6e54d85 (PR #38). La mascara tambien en el reemplazo, para
 // conservar el desplazamiento rip-relativo del lea.
+//
+// "test; je +0x25; lea rax, [log]; mov rbx, [rax]" es lo que el compilador genera para cualquier "if (error) os_log(...)":
+// en 24H232 tambien coincidia con el error "Unable to get firmware image file buffer", cuya rama de exito usa un buffer que
+// la llamada fallida no ha rellenado. El final, "mov rdi, rbx; mov esi, 0x10" (el tipo del log, OS_LOG_TYPE_ERROR), es de la
+// compuerta ("Failed to read BT clock"); el otro registra un fault (0x11). De amane1234/BlueToolFixup-FixA2DP-BLE 1d06e9d.
+// Para comprobar otra version: scripts/check_a2dp.py.
 // macOS 14+: "test r14d, r14d; je" -> "xor r14d, r14d; jmp"
 static const uint8_t kFastConnectA2DPGateOriginal14_0[] =
 {
     0x45, 0x85, 0xF6,
     0x74, 0x25,
     0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x18
+    0x48, 0x8B, 0x18,
+    0x48, 0x89, 0xDF,
+    0xBE, 0x10, 0x00, 0x00, 0x00
 };
 
 static const uint8_t kFastConnectA2DPGatePatched14_0[] =
@@ -335,7 +343,9 @@ static const uint8_t kFastConnectA2DPGatePatched14_0[] =
     0x45, 0x31, 0xF6,
     0xEB, 0x25,
     0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x18
+    0x48, 0x8B, 0x18,
+    0x48, 0x89, 0xDF,
+    0xBE, 0x10, 0x00, 0x00, 0x00
 };
 
 static const uint8_t kFastConnectA2DPGateMask14_0[] =
@@ -343,16 +353,20 @@ static const uint8_t kFastConnectA2DPGateMask14_0[] =
     0xFF, 0xFF, 0xFF,
     0xFF, 0xFF,
     0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
-    0xFF, 0xFF, 0xFF
+    0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF
 };
 
-// macOS 12/13: "test ebx, ebx; je" -> "xor ebx, ebx; jmp"
+// macOS 12/13: "test ebx, ebx; je" -> "xor ebx, ebx; jmp". Sin comprobar en ningun binario.
 static const uint8_t kFastConnectA2DPGateOriginal12_0[] =
 {
     0x85, 0xDB,
     0x74, 0x25,
     0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x18
+    0x48, 0x8B, 0x18,
+    0x48, 0x89, 0xDF,
+    0xBE, 0x10, 0x00, 0x00, 0x00
 };
 
 static const uint8_t kFastConnectA2DPGatePatched12_0[] =
@@ -360,7 +374,9 @@ static const uint8_t kFastConnectA2DPGatePatched12_0[] =
     0x31, 0xDB,
     0xEB, 0x25,
     0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00,
-    0x48, 0x8B, 0x18
+    0x48, 0x8B, 0x18,
+    0x48, 0x89, 0xDF,
+    0xBE, 0x10, 0x00, 0x00, 0x00
 };
 
 static const uint8_t kFastConnectA2DPGateMask12_0[] =
@@ -368,7 +384,9 @@ static const uint8_t kFastConnectA2DPGateMask12_0[] =
     0xFF, 0xFF,
     0xFF, 0xFF,
     0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
-    0xFF, 0xFF, 0xFF
+    0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF
 };
 
 static bool shouldPatchBoardId = false;
@@ -390,6 +408,9 @@ static mach_vm_address_t orig_cs_validate {};
 
 // Cada parche deja constancia la primera vez que se aplica. Si tras una actualizacion de macOS
 // un patron deja de coincidir, el parche desaparece del log en vez de fallar en silencio.
+//
+// cs_validate_page se ejecuta con el objeto de memoria del archivo bloqueado, y vnode_pagein dentro de un fallo de pagina:
+// los hooks solo apuntan lo que ha pasado, y lo escribe en el log reportCall (logEvents).
 enum PatchId : uint32_t {
     PatchSkipUpdate  = 1u << 0,
     PatchBlueToolBid = 1u << 1,
@@ -400,34 +421,120 @@ enum PatchId : uint32_t {
     PatchNvram       = 1u << 6,
     PatchBtdBid      = 1u << 7,
     PatchAddress     = 1u << 8,
-    PatchA2DP14      = 1u << 9,
-    PatchA2DP12      = 1u << 10,
+    PatchA2DP        = 1u << 9,
+};
+static const struct { PatchId id; const char *binary, *name; } patchNames[] = {
+    { PatchSkipUpdate,  "BlueTool",   "skip firmware auto-update" },
+    { PatchBlueToolBid, "BlueTool",   "board-id" },
+    { PatchVendor,      "bluetoothd", "vendor check" },
+    { PatchChipset,     "bluetoothd", "chipset range check" },
+    { PatchChipset13,   "bluetoothd", "chipset range check (13.3)" },
+    { PatchChipset15,   "bluetoothd", "chipset range check (15.4)" },
+    { PatchNvram,       "bluetoothd", "internal controller NVRAM check" },
+    { PatchBtdBid,      "bluetoothd", "board-id" },
+    { PatchAddress,     "bluetoothd", "same-address check" },
+    { PatchA2DP,        "bluetoothd", "fast-connect A2DP gate" },
 };
 static uint32_t appliedPatches = 0;
+static uint32_t loggedPatches = 0;      // solo reportCall
+static thread_call_t reportCall = nullptr;
 
-static inline void notePatch(PatchId id, const char *name, const char *path) {
-    if ((__atomic_fetch_or(&appliedPatches, (uint32_t)id, __ATOMIC_RELAXED) & id) == 0)
-        SYSLOG(MODULE_BTLFX, "patched %s: %s", path, name);
+static inline void scheduleReport() {
+    if (reportCall != nullptr)
+        thread_call_enter(reportCall);
 }
 
-static inline bool searchAndPatch(PatchId id, const char *name, const void *haystack, size_t haystackSize, const char *path, const void *needle, size_t findSize, const void *patch, size_t replaceSize) {
+static inline void notePatch(PatchId id) {
+    if ((__atomic_fetch_or(&appliedPatches, (uint32_t)id, __ATOMIC_RELAXED) & id) == 0)
+        scheduleReport();
+}
+
+static inline bool searchAndPatch(PatchId id, const void *haystack, size_t haystackSize, const void *needle, size_t findSize, const void *patch, size_t replaceSize) {
     if (!KernelPatcher::findAndReplace(const_cast<void *>(haystack), haystackSize, needle, findSize, patch, replaceSize))
         return false;
-    notePatch(id, name, path);
+    notePatch(id);
     return true;
 }
 
 template <size_t findSize, size_t replaceSize>
-static inline bool searchAndPatch(PatchId id, const char *name, const void *haystack, size_t haystackSize, const char *path, const uint8_t (&needle)[findSize], const uint8_t (&patch)[replaceSize]) {
-    return searchAndPatch(id, name, haystack, haystackSize, path, needle, findSize, patch, replaceSize);
+static inline bool searchAndPatch(PatchId id, const void *haystack, size_t haystackSize, const uint8_t (&needle)[findSize], const uint8_t (&patch)[replaceSize]) {
+    return searchAndPatch(id, haystack, haystackSize, needle, findSize, patch, replaceSize);
 }
 
 // patchMask nullptr: se escriben los replaceSize bytes enteros. Con mascara solo cambian los bits que
 // marca; los bytes comodin (p. ej. el desplazamiento de un call) quedan como estaban.
-static inline bool searchAndPatchWithMask(PatchId id, const char *name, const void *haystack, size_t haystackSize, const char *path, const void *needle, size_t findSize, const void *findMask, size_t findMaskSize, const void *patch, size_t replaceSize, const void *patchMask, size_t patchMaskSize) {
+static inline bool searchAndPatchWithMask(PatchId id, const void *haystack, size_t haystackSize, const void *needle, size_t findSize, const void *findMask, size_t findMaskSize, const void *patch, size_t replaceSize, const void *patchMask, size_t patchMaskSize) {
     if (!KernelPatcher::findAndReplaceWithMask(const_cast<void *>(haystack), haystackSize, needle, findSize, findMask, findMaskSize, patch, replaceSize, patchMask, patchMaskSize))
         return false;
-    notePatch(id, name, path);
+    notePatch(id);
+    return true;
+}
+
+#pragma mark - Compuerta A2DP (-btlfxa2dpcheck)
+
+// El patron es un modismo del compilador: en una version de macOS donde coincida con otro error, ese error pasaria a ser un
+// exito. Por eso solo se aplica en las versiones cuyo bluetoothd x86_64 se ha comprobado que lo contiene una vez
+// (-btlfxa2dpcheckforce, ademas de -btlfxa2dpcheck, lo aplica en otras), y nunca en un segundo sitio.
+static const char *const kA2DPVerifiedBuilds[] = { "24H232" };
+static bool a2dpForced = false;
+// kern.osversion. launchd la escribe despues de que arranque Lilu y antes que ningun demonio: se mira al validar las paginas.
+static const char *osBuild = nullptr;
+static int a2dpDecision = 0;            // 0 sin decidir, 1 version comprobada, -1 otra
+static uint64_t a2dpSite = 0;           // posicion en el archivo + 1 del sitio parcheado
+static uint64_t a2dpRefusedSite = 0;    // y del primer otro sitio donde coincide, que se deja como esta
+
+static bool a2dpBuildLogged = false, a2dpSiteLogged = false;   // solo reportCall
+
+static bool a2dpBuildAllowed() {
+    if (a2dpForced)
+        return true;
+    int decision = __atomic_load_n(&a2dpDecision, __ATOMIC_RELAXED);
+    if (decision == 0) {
+        if (osBuild == nullptr || osBuild[0] == '\0')
+            return false;
+        decision = -1;
+        for (auto build : kA2DPVerifiedBuilds)
+            if (strcmp(osBuild, build) == 0)
+                decision = 1;
+        if (__atomic_exchange_n(&a2dpDecision, decision, __ATOMIC_RELAXED) == 0 && decision < 0)
+            scheduleReport();
+    }
+    return decision > 0;
+}
+
+static void refuseA2DPSite(uint64_t offset) {
+    uint64_t none = 0;
+    if (__atomic_compare_exchange_n(&a2dpRefusedSite, &none, offset + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        scheduleReport();
+}
+
+static bool applyA2DPGate(const void *data, uint64_t pageOffset) {
+    if (!a2dpBuildAllowed())
+        return false;
+    const bool sonoma = getKernelVersion() >= KernelVersion::Sonoma;
+    const uint8_t *find = sonoma ? kFastConnectA2DPGateOriginal14_0 : kFastConnectA2DPGateOriginal12_0;
+    const uint8_t *mask = sonoma ? kFastConnectA2DPGateMask14_0 : kFastConnectA2DPGateMask12_0;
+    const uint8_t *replace = sonoma ? kFastConnectA2DPGatePatched14_0 : kFastConnectA2DPGatePatched12_0;
+    const size_t size = sonoma ? sizeof(kFastConnectA2DPGateOriginal14_0) : sizeof(kFastConnectA2DPGateOriginal12_0);
+
+    size_t found = 0;
+    if (!KernelPatcher::findPattern(find, mask, size, data, PAGE_SIZE, &found))
+        return false;
+    size_t second = found + 1;
+    if (KernelPatcher::findPattern(find, mask, size, data, PAGE_SIZE, &second)) {
+        refuseA2DPSite(pageOffset + second);
+        return false;
+    }
+    // El primer sitio parcheado es el unico: la pagina se vuelve a leer y a parchear, pero en el mismo sitio.
+    const uint64_t site = pageOffset + found + 1;
+    uint64_t current = 0;
+    if (!__atomic_compare_exchange_n(&a2dpSite, &current, site, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && current != site) {
+        refuseA2DPSite(pageOffset + found);
+        return false;
+    }
+    if (!KernelPatcher::findAndReplaceWithMask(static_cast<uint8_t *>(const_cast<void *>(data)) + found, size, find, size, mask, size, replace, size, mask, size, 1, 0))
+        return false;
+    notePatch(PatchA2DP);
     return true;
 }
 
@@ -475,14 +582,28 @@ static constexpr size_t kPatchedPagesBlockSize = kMaxPatchedPages * 2 * PAGE_SIZ
 static uint8_t *scratchPage = nullptr;      // ultimo PAGE_SIZE del bloque, compartido (se usa con el lock)
 static bool evictEnabled = false;
 static bool revalidateEnabled = false;
-static bool evictionLogged = false;
-static bool revalidationLogged = false;
 
-// Contadores publicados en el registro (solo desde publishCall, nunca desde los hooks).
+// El primer desalojo y la primera revalidacion se escriben en el log; los demas solo se cuentan.
+enum EventState : uint32_t { EventNone, EventBusy, EventReady, EventLogged };
+static struct { uint32_t state; off_t page, start, size; errno_t err; } firstEviction;
+static struct { uint32_t state; uint64_t page; bool blueTool, failed; } firstRevalidation;
+
+// true para el primero que llega, que rellena los datos y pone EventReady
+static inline bool claimEvent(uint32_t &state) {
+    uint32_t none = EventNone;
+    return __atomic_load_n(&state, __ATOMIC_RELAXED) == EventNone &&
+        __atomic_compare_exchange_n(&state, &none, (uint32_t)EventBusy, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
+
+static inline bool takeEvent(uint32_t &state) {
+    uint32_t ready = EventReady;
+    return __atomic_compare_exchange_n(&state, &ready, (uint32_t)EventLogged, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+// Contadores publicados en el registro (solo desde reportCall, nunca desde los hooks).
 static uint32_t evictionCount = 0;
 static uint32_t revalidationCount = 0;
 static uint32_t revalidationFailureCount = 0;
-static thread_call_t publishCall = nullptr;
 
 using t_ubc_msync = errno_t (*)(vnode_t, off_t, off_t, off_t *, int);
 using t_vnode_vid = uint32_t (*)(vnode_t);
@@ -490,7 +611,29 @@ static t_ubc_msync ubcMsync = nullptr;
 static t_vnode_vid vnodeVid = nullptr;
 static mach_vm_address_t orig_vnode_pagein {};
 
-static void publishCounters(thread_call_param_t, thread_call_param_t) {
+static void logEvents() {
+    const uint32_t applied = __atomic_load_n(&appliedPatches, __ATOMIC_RELAXED);
+    const uint32_t fresh = applied & ~__atomic_fetch_or(&loggedPatches, applied, __ATOMIC_RELAXED);
+    for (const auto &patch : patchNames)
+        if (fresh & patch.id)
+            SYSLOG(MODULE_BTLFX, "patched /usr/sbin/%s: %s", patch.binary, patch.name);
+
+    if (__atomic_load_n(&a2dpDecision, __ATOMIC_RELAXED) < 0 && !__atomic_exchange_n(&a2dpBuildLogged, true, __ATOMIC_RELAXED))
+        SYSLOG(MODULE_BTLFX, "-btlfxa2dpcheck: not applied, macOS build %s has not been checked (see scripts/check_a2dp.py; -btlfxa2dpcheckforce applies it anyway)", osBuild);
+    const uint64_t refused = __atomic_load_n(&a2dpRefusedSite, __ATOMIC_RELAXED);
+    if (refused != 0 && !__atomic_exchange_n(&a2dpSiteLogged, true, __ATOMIC_RELAXED))
+        SYSLOG(MODULE_BTLFX, "-btlfxa2dpcheck: the pattern also matches at 0x%llx, left as it is: it is ambiguous on this macOS build", (unsigned long long)(refused - 1));
+
+    if (takeEvent(firstEviction.state))
+        SYSLOG(MODULE_BTLFX, "evicted patched page 0x%llx before pagein 0x%llx+0x%llx (err %d); further evictions are not logged",
+               (unsigned long long)firstEviction.page, (unsigned long long)firstEviction.start, (unsigned long long)firstEviction.size, firstEviction.err);
+    if (takeEvent(firstRevalidation.state))
+        SYSLOG(MODULE_BTLFX, "page 0x%llx of %s was validated again with the patches applied; it was checked with its original bytes (%s); further revalidations are not logged",
+               (unsigned long long)firstRevalidation.page, firstRevalidation.blueTool ? "BlueTool" : "bluetoothd", firstRevalidation.failed ? "validation FAILED" : "validation ok");
+}
+
+static void report(thread_call_param_t, thread_call_param_t) {
+    logEvents();
     auto self = ADDPR(selfInstance);
     if (self == nullptr)
         return;
@@ -509,10 +652,6 @@ static void releasePatchedTable() {
         IOFree(patchedPagesBlock, kPatchedPagesBlockSize);
         patchedPagesBlock = nullptr;
         scratchPage = nullptr;
-    }
-    if (publishCall != nullptr) {
-        thread_call_free(publishCall);
-        publishCall = nullptr;
     }
 }
 
@@ -578,14 +717,18 @@ static void evictPatchedNeighbours(vnode_t vp, off_t start, off_t size) {
     for (size_t i = 0; i < victimCount; i++) {
         errno_t err = ubcMsync(vp, victims[i], victims[i] + PAGE_SIZE, nullptr, UBC_INVALIDATE);
         __atomic_fetch_add(&evictionCount, 1, __ATOMIC_RELAXED);
-        if (!__atomic_exchange_n(&evictionLogged, true, __ATOMIC_RELAXED))
-            SYSLOG(MODULE_BTLFX, "evicting patched page 0x%llx before pagein 0x%llx+0x%llx (err %d); further evictions are not logged",
-                   (unsigned long long)victims[i], (unsigned long long)start, (unsigned long long)size, err);
+        if (claimEvent(firstEviction.state)) {
+            firstEviction.page = victims[i];
+            firstEviction.start = start;
+            firstEviction.size = size;
+            firstEviction.err = err;
+            __atomic_store_n(&firstEviction.state, (uint32_t)EventReady, __ATOMIC_RELEASE);
+        }
         DBGLOG(MODULE_BTLFX, "evicted patched page 0x%llx before pagein 0x%llx+0x%llx (err %d)",
                (unsigned long long)victims[i], (unsigned long long)start, (unsigned long long)size, err);
     }
-    if (victimCount != 0 && publishCall != nullptr)
-        thread_call_enter(publishCall);
+    if (victimCount != 0)
+        scheduleReport();
 }
 
 static int patched_vnode_pagein(vnode_t vp, upl_t upl, upl_offset_t upl_offset, vm_object_offset_t f_offset, upl_size_t size, int flags, int *errorp) {
@@ -605,35 +748,36 @@ static bool writePage(void *dst, const uint8_t *src) {
 }
 
 // Aplica los parches de BlueTool (blueTool) o bluetoothd; devuelve si alguno coincidio.
-static bool applyPatches(bool blueTool, const void *data, const char *path) {
+static bool applyPatches(bool blueTool, const void *data, uint64_t pageOffset) {
     bool patched = false;
     if (blueTool) {
-        patched |= searchAndPatch(PatchSkipUpdate, "skip firmware auto-update", data, PAGE_SIZE, path, kSkipUpdateFilePathOriginal, kSkipUpdateFilePathPatched);
+        patched |= searchAndPatch(PatchSkipUpdate, data, PAGE_SIZE, kSkipUpdateFilePathOriginal, kSkipUpdateFilePathPatched);
         if (shouldPatchBoardId)
-            patched |= searchAndPatch(PatchBlueToolBid, "board-id", data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
+            patched |= searchAndPatch(PatchBlueToolBid, data, PAGE_SIZE, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
     } else {
-        patched |= searchAndPatch(PatchVendor, "vendor check", data, PAGE_SIZE, path, kVendorCheckOriginal, kVendorCheckPatched);
-        patched |= searchAndPatch(PatchChipset, "chipset range check", data, PAGE_SIZE, path, kBadChipsetCheckOriginal, kBadChipsetCheckPatched);
+        patched |= searchAndPatch(PatchVendor, data, PAGE_SIZE, kVendorCheckOriginal, kVendorCheckPatched);
+        patched |= searchAndPatch(PatchChipset, data, PAGE_SIZE, kBadChipsetCheckOriginal, kBadChipsetCheckPatched);
         if (getKernelVersion() >= KernelVersion::Ventura && getKernelVersion() < KernelVersion::Sequoia)
-            patched |= searchAndPatch(PatchChipset13, "chipset range check (13.3)", data, PAGE_SIZE, path, kBadChipsetCheckOriginal13_3, kBadChipsetCheckPatched13_3);
+            patched |= searchAndPatch(PatchChipset13, data, PAGE_SIZE, kBadChipsetCheckOriginal13_3, kBadChipsetCheckPatched13_3);
         if (getKernelVersion() >= KernelVersion::Sequoia)
-            patched |= searchAndPatch(PatchChipset15, "chipset range check (15.4)", data, PAGE_SIZE, path, kBadChipsetCheckOriginal15_4, kBadChipsetCheckPatched15_4);
+            patched |= searchAndPatch(PatchChipset15, data, PAGE_SIZE, kBadChipsetCheckOriginal15_4, kBadChipsetCheckPatched15_4);
         if (shouldPatchNvramCheck)
-            patched |= searchAndPatchWithMask(PatchNvram, "internal controller NVRAM check", data, PAGE_SIZE, path, kSkipInternalControllerNVRAMCheck13_3, sizeof(kSkipInternalControllerNVRAMCheck13_3), kSkipInternalControllerNVRAMCheckMask13_3, sizeof(kSkipInternalControllerNVRAMCheckMask13_3), kSkipInternalControllerNVRAMCheckPatched13_3, sizeof(kSkipInternalControllerNVRAMCheckPatched13_3), nullptr, 0);
+            patched |= searchAndPatchWithMask(PatchNvram, data, PAGE_SIZE, kSkipInternalControllerNVRAMCheck13_3, sizeof(kSkipInternalControllerNVRAMCheck13_3), kSkipInternalControllerNVRAMCheckMask13_3, sizeof(kSkipInternalControllerNVRAMCheckMask13_3), kSkipInternalControllerNVRAMCheckPatched13_3, sizeof(kSkipInternalControllerNVRAMCheckPatched13_3), nullptr, 0);
         if (shouldPatchBoardId)
-            patched |= searchAndPatch(PatchBtdBid, "board-id", data, PAGE_SIZE, path, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
+            patched |= searchAndPatch(PatchBtdBid, data, PAGE_SIZE, boardIdsWithUSBBluetooth[0], kBoardIdSize, BaseDeviceInfo::get().boardIdentifier, kBoardIdSize);
         // Como upstream: la mascara tambien en el reemplazo, para que el call conserve su destino.
         // Sin ella se escribia "call +0" y el call real se perdia (rompia bluetoothd desde la 1.0.0).
         if (shouldPatchAddress)
-            patched |= searchAndPatchWithMask(PatchAddress, "same-address check", data, PAGE_SIZE, path, kSkipAddressCheckOriginal, sizeof(kSkipAddressCheckOriginal), kSkipAddressCheckMask, sizeof(kSkipAddressCheckMask), kSkipAddressCheckPatched, sizeof(kSkipAddressCheckPatched), kSkipAddressCheckMask, sizeof(kSkipAddressCheckMask));
-        if (shouldPatchA2DPCheck) {
-            if (getKernelVersion() >= KernelVersion::Sonoma)
-                patched |= searchAndPatchWithMask(PatchA2DP14, "fast-connect A2DP gate (macOS 14+)", data, PAGE_SIZE, path, kFastConnectA2DPGateOriginal14_0, sizeof(kFastConnectA2DPGateOriginal14_0), kFastConnectA2DPGateMask14_0, sizeof(kFastConnectA2DPGateMask14_0), kFastConnectA2DPGatePatched14_0, sizeof(kFastConnectA2DPGatePatched14_0), kFastConnectA2DPGateMask14_0, sizeof(kFastConnectA2DPGateMask14_0));
-            else
-                patched |= searchAndPatchWithMask(PatchA2DP12, "fast-connect A2DP gate (macOS 12/13)", data, PAGE_SIZE, path, kFastConnectA2DPGateOriginal12_0, sizeof(kFastConnectA2DPGateOriginal12_0), kFastConnectA2DPGateMask12_0, sizeof(kFastConnectA2DPGateMask12_0), kFastConnectA2DPGatePatched12_0, sizeof(kFastConnectA2DPGatePatched12_0), kFastConnectA2DPGateMask12_0, sizeof(kFastConnectA2DPGateMask12_0));
-        }
+            patched |= searchAndPatchWithMask(PatchAddress, data, PAGE_SIZE, kSkipAddressCheckOriginal, sizeof(kSkipAddressCheckOriginal), kSkipAddressCheckMask, sizeof(kSkipAddressCheckMask), kSkipAddressCheckPatched, sizeof(kSkipAddressCheckPatched), kSkipAddressCheckMask, sizeof(kSkipAddressCheckMask));
+        if (shouldPatchA2DPCheck)
+            patched |= applyA2DPGate(data, pageOffset);
     }
     return patched;
+}
+
+// Solo se parchean las paginas que han pasado la validacion: una que no, no tiene los bytes de Apple.
+static bool validatedClean(const int *validated, const int *tainted) {
+    return validated != nullptr && *validated != 0 && (tainted == nullptr || *tainted == 0);
 }
 
 static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_object_offset_t page_offset, const void *data, int *validated_p, int *tainted_p, int *nx_p) {
@@ -659,7 +803,8 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
     if (lock == nullptr) {
         // Tabla inactiva: validar y parchear, como antes de la proteccion.
         FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
-        applyPatches(blueTool, data, path);
+        if (validatedClean(validated_p, tainted_p))
+            applyPatches(blueTool, data, page_offset);
         return;
     }
 
@@ -679,11 +824,12 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
     memcpy(scratchPage, data, PAGE_SIZE);
 
     FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
-    bool patched = applyPatches(blueTool, data, path);
+    const bool clean = validatedClean(validated_p, tainted_p);
+    bool patched = clean && applyPatches(blueTool, data, page_offset);
 
     if (again) {
         __atomic_fetch_add(&revalidationCount, 1, __ATOMIC_RELAXED);
-        failed = !(validated_p && *validated_p) || (tainted_p && *tainted_p);
+        failed = !clean;
         if (failed)
             __atomic_fetch_add(&revalidationFailureCount, 1, __ATOMIC_RELAXED);
     }
@@ -691,11 +837,14 @@ static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_o
         registered = rememberPatchedPage(vp, vid, (off_t)page_offset, scratchPage, static_cast<const uint8_t *>(data));
     IOLockUnlock(lock);
 
-    if (again && !__atomic_exchange_n(&revalidationLogged, true, __ATOMIC_RELAXED))
-        SYSLOG(MODULE_BTLFX, "page 0x%llx of %s was validated again with the patches applied; it was checked with its original bytes (%s); further revalidations are not logged",
-               (unsigned long long)page_offset, path, failed ? "validation FAILED" : "validation ok");
-    if ((again || registered) && publishCall != nullptr)
-        thread_call_enter(publishCall);
+    if (again && claimEvent(firstRevalidation.state)) {
+        firstRevalidation.page = page_offset;
+        firstRevalidation.blueTool = blueTool;
+        firstRevalidation.failed = failed;
+        __atomic_store_n(&firstRevalidation.state, (uint32_t)EventReady, __ATOMIC_RELEASE);
+    }
+    if (again || registered)
+        scheduleReport();
 }
 
 static void processPatcher(KernelPatcher &patcher) {
@@ -718,8 +867,22 @@ static void processPatcher(KernelPatcher &patcher) {
     if (getKernelVersion() <= KernelVersion::Sonoma)
         shouldPatchNvramCheck = checkKernelArgument("-btlfxnvramcheck");
     shouldPatchA2DPCheck = checkKernelArgument("-btlfxa2dpcheck");
-    if (shouldPatchA2DPCheck)
-        SYSLOG(MODULE_BTLFX, "-btlfxa2dpcheck: Fast-Connect A2DP workaround enabled (bluetoothd Read Clock gate)");
+    if (shouldPatchA2DPCheck) {
+        a2dpForced = checkKernelArgument("-btlfxa2dpcheckforce");
+        if (!a2dpForced) {
+            osBuild = reinterpret_cast<const char *>(patcher.solveSymbol(KernelPatcher::KernelID, "_osversion"));
+            if (osBuild == nullptr) {
+                patcher.clearError();
+                shouldPatchA2DPCheck = false;
+            }
+        }
+        SYSLOG(MODULE_BTLFX, "-btlfxa2dpcheck: Fast-Connect A2DP workaround %s", a2dpForced ? "enabled on any macOS build" :
+               shouldPatchA2DPCheck ? "requested, for the macOS builds it has been checked on" : "not applied, failed to resolve osversion");
+    }
+
+    reportCall = thread_call_allocate(report, nullptr);
+    if (reportCall == nullptr)
+        SYSLOG(MODULE_BTLFX, "failed to allocate the thread call, patches will not be logged nor counters published");
 
     // Antes que cs_validate_page: si esto falla no se registra ninguna pagina y todo sigue como antes.
     evictEnabled = !checkKernelArgument("-ibtnoevict");
@@ -759,9 +922,6 @@ static void processPatcher(KernelPatcher &patcher) {
                 patchedPages[i].patched = patchedPagesBlock + (2 * i + 1) * PAGE_SIZE;
             }
             scratchPage = patchedPagesBlock + kMaxPatchedPages * 2 * PAGE_SIZE;
-            publishCall = thread_call_allocate(publishCounters, nullptr);
-            if (publishCall == nullptr)
-                SYSLOG(MODULE_BTLFX, "failed to allocate the counters thread call, counters will not be published");
         }
     }
     if (evictEnabled) {
